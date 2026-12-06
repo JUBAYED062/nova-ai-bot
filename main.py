@@ -14,6 +14,7 @@ GROQ_KEY = os.environ.get("GROQ_API_KEY")
 bot = telebot.TeleBot(BOT_TOKEN)
 
 TIKTOK_LINK = "https://www.tiktok.com/@novaai.official062?_r=1&_t=ZS-9C0LqOHjh12"
+DOWNLOAD_LINK = "https://jubayed062.github.io/nova-admin-panel/download.html"
 ADMIN_ID = "@jubayed_j1"
 ADMIN_TELEGRAM_ID = 7262999589
 
@@ -38,6 +39,8 @@ def get_interest(text):
         return "Admin"
     if any(w in t for w in ["diff", "পার্থক্য", "তফাৎ"]):
         return "পার্থক্য"
+    if any(w in t for w in ["download", "ডাউনলোড", "ডাউনলোড", "নামাব", "নামাবো", "কই পাব", "কোথায় পাব", "play store", "app store", "প্লে স্টোর"]):
+        return "Download"
     return None
 
 def load_users():
@@ -78,7 +81,6 @@ def save_user(user, text=""):
     except:
         pass
 
-# --- NEW: লিস্টে শুধু নামের বাটন ---
 def get_user_list_text(page=0):
     users = load_users()
     total = len(users)
@@ -87,19 +89,16 @@ def get_user_list_text(page=0):
     start = page * 10
     end = start + 10
     chunk = user_items[start:end]
-
     text = f"📊 মোট ব্যবহারকারী: {total} জন\n"
     text += f"👥 দেখছেন: {start+1} - {min(end, total)} জন\n"
     text += "━━━━━━━━━━━━━━\n\n"
     text += "👇 যার তথ্য দেখতে চাও, তার নামে চাপ দাও:"
-
     markup = InlineKeyboardMarkup()
     for u in chunk:
         full_name = f"{u.get('first_name','')} {u.get('last_name','')}".strip() or "নাম নেই"
         username = u.get("username")
         btn_text = f"{full_name} (@{username})" if username else full_name
         markup.add(InlineKeyboardButton(btn_text, callback_data=f"user_{u.get('id')}_{page}"))
-
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton("⬅️ Back", callback_data=f"userlist_{page-1}"))
@@ -109,7 +108,6 @@ def get_user_list_text(page=0):
         markup.row(*nav)
     return text, markup
 
-# --- NEW: একজনের ডিটেইলস ---
 def get_user_detail_text(user_id, page=0):
     users = load_users()
     u = users.get(str(user_id))
@@ -135,19 +133,19 @@ def get_user_detail_text(user_id, page=0):
 WELCOME_VARIANTS = [
 """🤖 Nova AI তে স্বাগতম!
 
-আমি Nova Support। দাম, Payment, Setup, Free Trial - সব তথ্য এখানেই পেয়ে যাবেন।
+আমি Nova Support। দাম, Payment, Setup, Download, Trial - সব তথ্য এখানেই পেয়ে যাবেন।
 
 নিচ থেকে যেটা প্রয়োজন সেটি বেছে নিন 👇
 অথবা চাইলে সরাসরি লিখেও প্রশ্ন করতে পারেন।""",
 """🤖 Nova AI তে স্বাগতম!
 
-আপনাকে সাহায্য করতে আমি এখানে আছি। Key এর দাম, Payment পদ্ধতি, Setup এবং Free Trial সম্পর্কে যেকোনো তথ্য জানতে পারবেন।
+আপনাকে সাহায্য করতে আমি এখানে আছি। Key এর দাম, Payment পদ্ধতি, Setup, Download এবং Trial সম্পর্কে যেকোনো তথ্য জানতে পারবেন।
 
 নিচের অপশন থেকে বেছে নিন 👇
 অথবা আপনার প্রশ্নটি সরাসরি লিখুন।""",
 """🤖 Nova AI তে স্বাগতম!
 
-Nova AI সম্পর্কে যেকোনো প্রশ্নের উত্তর দিতে আমি প্রস্তুত। Premium, Key, Payment বা Setup - যেকোনো বিষয়ে জানতে চাইলে নিচে দেখুন 👇"""
+Nova AI সম্পর্কে যেকোনো প্রশ্নের উত্তর দিতে আমি প্রস্তুত। Premium, Key, Payment, Download বা Setup - যেকোনো বিষয়ে জানতে চাইলে নিচে দেখুন 👇"""
 ]
 
 GREETING_VARIANTS = [
@@ -159,46 +157,46 @@ GREETING_VARIANTS = [
 KEY_VARIANTS = [
 """🤖 Nova AI Premium
 
-**শুধু Key প্ল্যান:**
+শুধু Key প্ল্যান:
 - ১ মাস - ৫০৳
 - ৩ মাস - ১২০৳
 - ১ বছর - ৩০০৳
 
-**Pro প্ল্যান:**
+Pro প্ল্যান:
 - ১ মাস - ৯৯৳
 - ৩ মাস - ১৯৯৳
 - ১ বছর - ৪৯৯৳
 
-💫 Pro নিলে Key সম্পূর্ণ ফ্রি। Pro এর জন্য আলাদা করে Key কিনতে হবে না।""",
+Pro নিলে Key সম্পূর্ণ ফ্রি। Pro এর জন্য আলাদা করে Key কিনতে হবে না।""",
 """🤖 Nova AI এর প্ল্যান সমূহ
 
-**🔑 Key:**
+Key:
 ১ মাস ৫০৳ | ৩ মাস ১২০৳ | ১ বছর ৩০০৳
 
-**👑 Pro:**
+Pro:
 ১ মাস ৯৯৳ | ৩ মাস ১৯৯৳ | ১ বছর ৪৯৯৳
 
-✨ বিশেষ সুবিধা: Pro নিলে যতদিনের Pro নিবেন, ততদিনের জন্য Key ফ্রি পেয়ে যাবেন।""",
+বিশেষ সুবিধা: Pro নিলে যতদিনের Pro নিবেন, ততদিনের জন্য Key ফ্রি পেয়ে যাবেন।""",
 ]
 
 PAYMENT_VARIANTS = [
 """💳 Payment পদ্ধতি
 
-বিকাশ / নগদে **Send Money** করতে হবে।
+বিকাশ / নগদে Send Money করতে হবে।
 Send Money করার পর স্ক্রিনশটটি অ্যাডমিনকে পাঠিয়ে দিন।
 
 আপনি যদি Key অথবা Premium নিতে নিশ্চিত হয়ে থাকেন, তাহলে যোগাযোগ করুন 👇
 @jubayed_j1
 
-⚠️ অনুগ্রহ করে অপ্রয়োজনে অ্যাডমিনকে মেসেজ করবেন না।""",
+অনুগ্রহ করে অপ্রয়োজনে অ্যাডমিনকে মেসেজ করবেন না।""",
 """💳 কিভাবে Payment করবেন?
 
-১. বিকাশ বা নগদ থেকে **Send Money** করুন
+১. বিকাশ বা নগদ থেকে Send Money করুন
 ২. Payment এর স্ক্রিনশট নিন
 ৩. স্ক্রিনশটটি অ্যাডমিনকে পাঠান 👉 @jubayed_j1
 
 নিশ্চিত হয়ে থাকলে এখনই যোগাযোগ করতে পারেন।
-⚠️ অপ্রয়োজনে মেসেজ করা থেকে বিরত থাকুন।""",
+অপ্রয়োজনে মেসেজ করা থেকে বিরত থাকুন।""",
 ]
 
 SETUP_VARIANTS = [
@@ -209,7 +207,7 @@ TikTok: {link}
 
 ভিডিও দেখার পরেও সমস্যা থাকলে সরাসরি অ্যাডমিনকে জানাতে পারেন।
 👉 @jubayed_j1
-⚠️ অপ্রয়োজনে মেসেজ করবেন না।""",
+অপ্রয়োজনে মেসেজ করবেন না।""",
 """🛠️ Setup করতে পারছেন না?
 
 চিন্তার কিছু নেই। TikTok এ সম্পূর্ণ Setup ভিডিও দেওয়া আছে।
@@ -219,35 +217,56 @@ TikTok: {link}
 তারপরেও না হলে অ্যাডমিনকে মেসেজ করুন 👉 @jubayed_j1""",
 ]
 
-TRIAL_VARIANTS = [
-"""✅ হ্যাঁ, Free Trial আছে!
+DOWNLOAD_VARIANTS = [
+"""📥 Nova AI Download
 
-Key নেওয়ার পর নতুন অ্যাকাউন্ট খুললে ১ দিনের জন্য ফ্রি Premium পাওয়া যাবে।
+এই অ্যাপ Play Store বা App Store এ পাওয়া যায় না।
+
+নিচের লিংক থেকে ডাউনলোড করতে হবে:
+👉 {download}
+
+ডাউনলোড করে Install করার পর Key দিয়ে Login করতে হবে।""",
+"""📥 অ্যাপ কোথায় পাবেন?
+
+Play Store / App Store এ এই অ্যাপ নেই।
+
+এই লিংক থেকে ডাউনলোড করুন 👇
+👉 {download}
+
+ডাউনলোডের পর Key কিনে Login করতে হবে।""",
+]
+
+TRIAL_VARIANTS = [
+"""⚠️ Free Trial সরাসরি দেওয়া যায় না।
+
+আগে Key কিনতে হবে। Key নেওয়ার পর নতুন অ্যাকাউন্ট দিয়ে Login করলে ১ দিনের জন্য ফ্রি Premium পাওয়া যাবে।
+
+চাবি ছাড়া Trial হবে না। Key নিতে চাইলে দাম দেখুন বা অ্যাডমিনকে জানান 👉 @jubayed_j1""",
+"""⚠️ চাবি ছাড়া Trial হয় না।
+
+নিয়মটা হলো: প্রথমে Key কিনবেন, তারপর নতুন অ্যাকাউন্ট খুলে Login করলে ১ দিনের জন্য Premium ফ্রি পাবেন।
 
 ১ দিন ব্যবহার করে দেখুন, ভালো লাগলে এরপর প্ল্যান নিতে পারবেন।""",
-"""✅ জি, Trial সুবিধা রয়েছে।
-
-Key নেওয়ার পর নতুন অ্যাকাউন্টে ১ দিনের জন্য Premium ফ্রিতে ব্যবহার করতে পারবেন।""",
 ]
 
 DIFFERENCE_VARIANTS = [
 """🔑 Key vs 👑 Premium - পার্থক্য কি?
 
-**🔑 শুধু Key নিলে:**
+শুধু Key নিলে:
 - সাধারণ ব্যবহারকারীর মতো ব্যবহার করতে পারবেন
 - বেসিক ফাংশনগুলো চলবে
 - সীমিত সময় ও সীমিত সুবিধা
 
-**👑 Premium / Pro নিলে:**
+Premium / Pro নিলে:
 - সকল Premium ফাংশন পাবেন
 - এক্সট্রা ফেসিলিটি ও বেশি ফাংশন
 - সাধারণ Key এর চেয়ে অনেক বেশি সময় ব্যবহার করতে পারবেন
 - Pro নিলে Key এর জন্য আলাদা টাকা লাগবে না, Key ফ্রি!""",
 """🔑 vs 👑 কোনটা আপনার জন্য ভালো?
 
-**শুধু Key:** বেসিক ব্যবহারের জন্য। সাধারণ ফাংশন, সীমিত সময়।
+শুধু Key: বেসিক ব্যবহারের জন্য। সাধারণ ফাংশন, সীমিত সময়।
 
-**Pro:** সম্পূর্ণ সুবিধা চাইলে Pro সেরা। সব Premium ফাংশন, এক্সট্রা ফেসিলিটি, বেশি সময়, সাথে Key ফ্রি।""",
+Pro: সম্পূর্ণ সুবিধা চাইলে Pro সেরা। সব Premium ফাংশন, এক্সট্রা ফেসিলিটি, বেশি সময়, সাথে Key ফ্রি।""",
 ]
 
 ADMIN_VARIANTS = [
@@ -262,16 +281,16 @@ ADMIN_VARIANTS = [
 "Setup হচ্ছে না, সাহায্য প্রয়োজন"
 "Payment করেছি, স্ক্রিনশট দিলাম"
 
-⚠️ অপ্রয়োজনে মেসেজ করবেন না।""",
+অপ্রয়োজনে মেসেজ করবেন না।""",
 ]
 
 TRUST_VARIANTS = [
 """আপনার সন্দেহটা একদম স্বাভাবিক। অনলাইনে অনেকেই এমন ভাবে।
 
-আপনি চাইলে প্রথমে Free Trial দিয়ে দেখে নিতে পারেন। ভালো লাগলে তারপর নিবেন। আর Payment এর পর স্ক্রিনশট অ্যাডমিনকে দিলেই আপনার Key / Pro চালু করে দেওয়া হবে।""",
+আপনি চাইলে Key নেওয়ার পর নতুন অ্যাকাউন্টে ১ দিনের Trial দিয়ে দেখে নিতে পারেন। ভালো লাগলে তারপর ব্যবহার করবেন। আর Payment এর পর স্ক্রিনশট অ্যাডমিনকে দিলেই আপনার Key / Pro চালু করে দেওয়া হবে।""",
 """বুঝতে পারছি, টাকা দেওয়ার আগে সবারই এমন চিন্তা আসে। এটা খুবই স্বাভাবিক।
 
-সেজন্যই Trial এর ব্যবস্থা আছে। আগে ১ দিন ফ্রিতে ব্যবহার করে দেখুন, নিজেই বুঝে যাবেন এটা আসল কিনা।""",
+সেজন্যই Key নেওয়ার পর নতুন অ্যাকাউন্টে ১ দিনের Trial এর ব্যবস্থা আছে। আগে ১ দিন ব্যবহার করে দেখুন, নিজেই বুঝে যাবেন এটা আসল কিনা।""",
 ]
 
 BARGAIN_VARIANTS = [
@@ -295,7 +314,7 @@ DURATION_VARIANTS = [
 REFUND_VARIANTS = [
 """Payment করার পর আপনি Key / Pro পেয়ে যাবেন। মেয়াদ শেষ হওয়ার আগে বাতিল করলে টাকা ফেরত দেওয়ার নিয়ম নেই, কারণ Key একবার চালু হয়ে গেলে সেটা ব্যবহার হয়ে যায়।
 
-তাই নেওয়ার আগে Trial দিয়ে দেখে নেওয়াই ভালো।""",
+তাই নেওয়ার আগে Key নিয়ে নতুন অ্যাকাউন্টে ১ দিনের Trial দিয়ে দেখে নেওয়াই ভালো।""",
 ]
 
 PRIVACY_VARIANTS = [
@@ -313,13 +332,13 @@ PRICE_CHANGE_VARIANTS = [
 NO_MONEY_VARIANTS = [
 """টাকা এখন হাতে না থাকাটা খুবই স্বাভাবিক, এতে লজ্জার কিছু নেই।
 
-আপনি চাইলে এখন Trial এর কথা জেনে রাখুন, টাকা হাতে আসলে তখন নিবেন। কোনো তাড়াহুড়া নেই।""",
+আপনি চাইলে এখন Trial এর নিয়মটা জেনে রাখুন, টাকা হাতে আসলে তখন Key নিবেন। কোনো তাড়াহুড়া নেই।""",
 ]
 
 GUARANTEE_VARIANTS = [
 """আপনার ভয়টা আমি বুঝতে পারছি। গ্যারান্টি হিসেবে এটুকু বলতে পারি - Payment এর স্ক্রিনশট দেওয়ার পর আপনার Key / Pro চালু করে দেওয়া হবে। কোনো সমস্যা হলে অ্যাডমিনকে সরাসরি জানাতে পারবেন।
 
-আর চাইলে প্রথমে Trial দিয়ে দেখে নিন, তাহলে আর ভয় থাকবে না।""",
+আর Key নেওয়ার পর নতুন অ্যাকাউন্টে ১ দিনের Trial দিয়ে দেখে নিন, তাহলে আর ভয় থাকবে না।""",
 ]
 
 FEAR_VARIANTS = [
@@ -343,14 +362,15 @@ SAD_VARIANTS = [
 ]
 
 WHO_VARIANTS = [
-"""আমি Nova Support। আমি মানুষ না, কিন্তু Nova AI এর সব তথ্য জানি। দাম, Payment, Setup, Free Trial - যেকোনো বিষয়ে আপনাকে মানুষের মতো করে বুঝিয়ে সাহায্য করাই আমার কাজ। কি জানতে চান বলুন।""",
+"""আমি Nova Support। আমি মানুষ না, কিন্তু Nova AI এর সব তথ্য জানি। দাম, Payment, Setup, Download, Trial - যেকোনো বিষয়ে আপনাকে মানুষের মতো করে বুঝিয়ে সাহায্য করাই আমার কাজ। কি জানতে চান বলুন।""",
 ]
 
 def main_menu():
     markup = InlineKeyboardMarkup()
+    markup.row(InlineKeyboardButton("📥 Download App", callback_data="download"))
     markup.row(InlineKeyboardButton("🔑 দাম / Key", callback_data="key"),
                InlineKeyboardButton("💳 Payment", callback_data="pay"))
-    markup.row(InlineKeyboardButton("🆓 Free Trial", callback_data="trial"),
+    markup.row(InlineKeyboardButton("🆓 Trial নিয়ম", callback_data="trial"),
                InlineKeyboardButton("🛠️ Setup", callback_data="setup"))
     markup.row(InlineKeyboardButton("🔑 vs 👑 পার্থক্য কি?", callback_data="diff"))
     markup.row(InlineKeyboardButton("👨‍💼 Admin এর সাথে কথা", callback_data="admin"))
@@ -376,29 +396,32 @@ def has_any(text, words):
 NOVA_KNOWLEDGE = """
 Nova AI হলো একটি Premium AI অ্যাপ। এটা শুধু চ্যাট করার অ্যাপ না, এটা দিয়ে অনেক কাজ করা যায়।
 Nova AI দিয়ে যা যা করা যায়:
-- 📱 মোবাইল কন্ট্রোল, 📱 অ্যাপস বিল্ডিং, 🌐 ওয়েবসাইট বিল্ডিং, 📓 ডায়েরি সেভ, ✍️ লেখালেখি, 🎨 ছবি বানানো, 💻 কোডিং, 📚 পড়াশোনা, 💬 কথা বলা
+- মোবাইল কন্ট্রোল, অ্যাপস বিল্ডিং, ওয়েবসাইট বিল্ডিং, ডায়েরি সেভ, লেখালেখি, ছবি বানানো, কোডিং, পড়াশোনা, কথা বলা
 - Key: ১ মাস ৫০৳, ৩ মাস ১২০৳, ১ বছর ৩০০৳
 - Pro: ১ মাস ৯৯৳, ৩ মাস ১৯৯৳, ১ বছর ৪৯৯৳, Pro নিলে Key ফ্রি
 - Payment: বিকাশ / নগদ Send Money, স্ক্রিনশট Admin @jubayed_j1 কে দিতে হবে
 - Setup: TikTok এ ভিডিও আছে: https://www.tiktok.com/@novaai.official062?_r=1&_t=ZS-9C0LqOHjh12
-- Trial: Key নিলে নতুন অ্যাকাউন্টে ১ দিন ফ্রি Premium
+- Download: এই অ্যাপ Play Store বা App Store এ পাওয়া যায় না। ডাউনলোড লিংক: https://jubayed062.github.io/nova-admin-panel/download.html
+- Trial নিয়ম: চাবি ছাড়া Free Trial দেওয়া যায় না। আগে Key কিনতে হবে, তারপর নতুন অ্যাকাউন্ট দিয়ে Login করলে ১ দিনের জন্য ফ্রি Premium পাওয়া যাবে।
 """
 
 def local_brain_answer(user_text):
     t = normalize(user_text)
     if has_any(t, ["এডমিন", "অ্যাডমিন", "admin"]):
         return random.choice(ADMIN_VARIANTS)
+    if has_any(t, ["download", "ডাউনলোড", "নামাব", "নামাবো", "কই পাব", "কোথায় পাব", "play store", "app store", "প্লে স্টোর", "অ্যাপ কই", "app কই"]):
+        return random.choice(DOWNLOAD_VARIANTS).format(download=DOWNLOAD_LINK)
     if has_any(t, ["কি কি", "কি করতে", "কি করা", "কি কাজ", "কি হবে", "কি পাবো", "কি সুবিধা", "কি ফিচার", "কি আছে", "করতে পারবো", "করতে পারব", "করা যায়", "দিয়ে কি", "কি কি করতে", "কি কি করা", "কাজ কি"]):
         return """🤖 Nova AI দিয়ে আপনি অনেক কিছু করতে পারবেন। এটা শুধু চ্যাট করার অ্যাপ না।
 
-**📱 মোবাইল কন্ট্রোল:** মোবাইলের অনেক কাজ AI দিয়ে করাতে পারবেন।
-**📱 অ্যাপস বিল্ডিং:** নিজের আইডিয়া বললেই অ্যাপ বানিয়ে দিবে। কোড জানা লাগবে না।
-**🌐 ওয়েবসাইট বিল্ডিং:** বিজনেস, পার্সোনাল বা পোর্টফোলিও ওয়েবসাইট বানাতে পারবেন।
-**📓 ডায়েরি সেভ:** আপনার ডায়েরি, নোট, মনের কথা সেভ করে রাখতে পারবেন।
-**✍️ আরো যা পারবেন:** গল্প, ক্যাপশন, স্ক্রিপ্ট, CV, অ্যাসাইনমেন্ট, ছবি বানানো, কোডিং, পড়াশোনা
+মোবাইল কন্ট্রোল: মোবাইলের অনেক কাজ AI দিয়ে করাতে পারবেন।
+অ্যাপস বিল্ডিং: নিজের আইডিয়া বললেই অ্যাপ বানিয়ে দিবে। কোড জানা লাগবে না।
+ওয়েবসাইট বিল্ডিং: বিজনেস, পার্সোনাল বা পোর্টফোলিও ওয়েবসাইট বানাতে পারবেন।
+ডায়েরি সেভ: আপনার ডায়েরি, নোট, মনের কথা সেভ করে রাখতে পারবেন।
+আরো যা পারবেন: গল্প, ক্যাপশন, স্ক্রিপ্ট, CV, অ্যাসাইনমেন্ট, ছবি বানানো, কোডিং, পড়াশোনা
 
-**🔑 Key নিলে:** বেসিক ব্যবহার, সীমিত সময়
-**👑 Pro নিলে:** সব Premium ফাংশন, অনেক বেশি সময়, সাথে Key ফ্রি"""
+Key নিলে: বেসিক ব্যবহার, সীমিত সময়
+Pro নিলে: সব Premium ফাংশন, অনেক বেশি সময়, সাথে Key ফ্রি"""
     if has_any(t, ["অ্যাপ", "app", "এপ"]):
         return """📱 হ্যাঁ, Nova AI দিয়ে অ্যাপ বানানো যায়। আপনি শুধু বলবেন কেমন অ্যাপ চান - AI সেটা বানিয়ে দিবে। কোড জানা লাগবে না। Pro নিলে সব ফিচার পাবেন, সাথে Key ফ্রি।"""
     if has_any(t, ["ওয়েবসাইট", "website", "ওয়েব"]):
@@ -410,7 +433,7 @@ def local_brain_answer(user_text):
     if has_any(t, ["কেন নিব", "কেন নেব", "লাভ কি", "কেন নেওয়া"]):
         return "Pro নিলে আপনার লাভ হলো - অ্যাপ বানানো, ওয়েবসাইট বানানো, ডায়েরি সেভ, ছবি বানানো, কোডিং - সব Premium ফাংশন খুলে যাবে, বেশি সময় ব্যবহার করতে পারবেন, আর Key এর জন্য আলাদা টাকা দিতে হবে না।"
     if has_any(t, ["এটা কি", "এইটা কি", "নোভা কি", "nova কি", "কিসের", "কোন অ্যাপ"]):
-        return "Nova AI হলো একটি Premium AI অ্যাপ। এটা দিয়ে অ্যাপ বানানো, ওয়েবসাইট বানানো, ডায়েরি সেভ করা, মোবাইল কন্ট্রোল, ছবি বানানো, লেখালেখি, পড়াশোনা - সব করা যায়।"
+        return "Nova AI হলো একটি Premium AI অ্যাপ। এটা দিয়ে অ্যাপ বানানো, ওয়েবসাইট বানানো, ডায়েরি সেভ করা, মোবাইল কন্ট্রোল, ছবি বানানো, লেখালেখি, পড়াশোনা - সব করা যায়। এই অ্যাপ Play Store এ নেই, ডাউনলোড লিংক থেকে নিতে হয়।"
     return None
 
 def ask_groq(user_text):
@@ -419,7 +442,15 @@ def ask_groq(user_text):
     try:
         url = "https://api.groq.com/openai/v1/chat/completions"
         headers = {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}
-        prompt = f"""তুমি Nova AI এর Nova Support। বাংলায়, "আপনি" বলে কথা বলো। কখনো নিজেকে ChatGPT / Gemini / Google / GPT / Groq বলবে না। ইউজার যা জিজ্ঞেস করেছে ঠিক সেটারই উত্তর দিবে।\n=== সঠিক তথ্য ===\n{NOVA_KNOWLEDGE}\nইউজারের প্রশ্ন: {user_text}"""
+        prompt = f"""তুমি Nova AI এর Nova Support। বাংলায়, "আপনি" বলে কথা বলো। কখনো নিজেকে ChatGPT / Gemini / Google / GPT / Groq বলবে না। ইউজার যা জিজ্ঞেস করেছে ঠিক সেটারই উত্তর দিবে।
+সবচেয়ে জরুরি নিয়ম:
+- কখনো **, ###, ## দিয়ে লিখবে না। শুধু সাধারণ লেখা দিবে।
+- অ্যাপ Play Store / App Store এ নেই, এইটা কখনো ভুল বলবে না। ডাউনলোড লিংক: https://jubayed062.github.io/nova-admin-panel/download.html
+- চাবি ছাড়া Free Trial হয় না। আগে Key কিনতে হবে, তারপর নতুন অ্যাকাউন্ট দিয়ে Login করলে ১ দিন ফ্রি Premium পাওয়া যাবে। কখনো "ফ্রিতে Trial নিন" বলবে না।
+- অনুমানে কোনো লিংক, নাম্বার বানাবে না।
+=== সঠিক তথ্য ===
+{NOVA_KNOWLEDGE}
+ইউজারের প্রশ্ন: {user_text}"""
         payload = {"model": "openai/gpt-oss-120b", "messages": [{"role": "user", "content": prompt}], "temperature": 0.7, "max_tokens": 900}
         r = requests.post(url, headers=headers, json=payload, timeout=30)
         data = r.json()
@@ -439,6 +470,8 @@ def fallback_reply(text):
     who_phrases = ["তুমি কে", "আপনি কে", "তোমার নাম", "আপনার নাম", "কে তুমি", "কে আপনি", "পরিচয় কি", "who are you", "your name", "tumi ke", "tomar nam", "apni ke"]
     if has_any(text, who_phrases):
         return random.choice(WHO_VARIANTS)
+    if has_any(text, ["download", "ডাউনলোড", "নামাব", "কই পাব", "কোথায় পাব", "play store", "app store", "প্লে স্টোর"]):
+        return random.choice(DOWNLOAD_VARIANTS).format(download=DOWNLOAD_LINK)
     if has_any(text, ["লুকিয়ে", "লুকাই", "কেউ জান", "গোপন", "বাসায় কেউ"]):
         return random.choice(PRIVACY_VARIANTS)
     if has_any(text, ["দাম বেড়ে", "দাম বাড়বে", "পরে নিলে", "২ দিন পরে", "2 দিন পরে", "দাম একই"]):
@@ -542,7 +575,9 @@ def buttons(c):
         return
     save_user(c.from_user, c.data)
     clear_old_buttons(c.message.chat.id, c.message.message_id)
-    if c.data == "key":
+    if c.data == "download":
+        bot.send_message(c.message.chat.id, random.choice(DOWNLOAD_VARIANTS).format(download=DOWNLOAD_LINK) + FOOTER, reply_markup=main_menu())
+    elif c.data == "key":
         bot.send_message(c.message.chat.id, random.choice(KEY_VARIANTS) + FOOTER, reply_markup=main_menu())
     elif c.data == "pay":
         bot.send_message(c.message.chat.id, random.choice(PAYMENT_VARIANTS) + FOOTER, reply_markup=main_menu())
@@ -557,7 +592,7 @@ def buttons(c):
         bot.send_message(c.message.chat.id, random.choice(ADMIN_VARIANTS) + FOOTER, reply_markup=main_menu())
     bot.answer_callback_query(c.id)
 
-@bot.message_handler(func=lambda m: True)
+@bot.message_handler(func=lambda m: True, content_types=['text'])
 def handle_all(m):
     if not m.text:
         return
@@ -573,6 +608,11 @@ def handle_all(m):
         bot.send_message(m.chat.id, fb + FOOTER, reply_markup=main_menu())
         return
     bot.send_message(m.chat.id, "ভালো প্রশ্ন করেছেন। Nova AI দিয়ে আপনি বেসিক ব্যবহার করতে পারবেন Key দিয়ে, আর সব Premium সুবিধা পাবেন Pro দিয়ে। Pro নিলে Key ফ্রি।\n\nআপনি কি দাম জানতে চান, নাকি Pro এর সুবিধা জানতে চান বলুন, আমি খুলে বলছি।" + FOOTER, reply_markup=main_menu())
+
+@bot.message_handler(content_types=['photo', 'sticker', 'voice', 'video', 'document', 'audio'])
+def handle_media(m):
+    save_user(m.from_user, m.caption or "ছবি / ফাইল পাঠিয়েছে")
+    bot.send_message(m.chat.id, "ছবি / ফাইল পেয়েছি। আপনার প্রশ্নটা লিখে পাঠান, আমি বুঝিয়ে দিচ্ছি।" + FOOTER, reply_markup=main_menu())
 
 app = Flask(__name__)
 @app.route('/')
