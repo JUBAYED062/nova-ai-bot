@@ -3,6 +3,7 @@ import os
 import requests
 import random
 import re
+import json
 from flask import Flask
 import threading
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -13,8 +14,61 @@ bot = telebot.TeleBot(BOT_TOKEN)
 
 TIKTOK_LINK = "https://www.tiktok.com/@novaai.official062?_r=1&_t=ZS-9C0LqOHjh12"
 ADMIN_ID = "@jubayed_j1"
+ADMIN_TELEGRAM_ID = 7262999589
 
 FOOTER = "\n\n━━━━━━━━━━━━━━\n💬 সমস্যা সমাধান না হলে 👉 @jubayed_j1"
+
+# ================= USER TRACKING - NEW =================
+USERS_FILE = "users.json"
+
+def load_users():
+    try:
+        with open(USERS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except:
+        return {}
+
+def save_user(user_id, username, name):
+    try:
+        users = load_users()
+        users[str(user_id)] = {"username": username, "name": name}
+        with open(USERS_FILE, "w", encoding="utf-8") as f:
+            json.dump(users, f, ensure_ascii=False)
+    except:
+        pass
+
+def get_user_list_text(page=0):
+    users = load_users()
+    total = len(users)
+    user_items = list(users.values())
+    user_items = user_items[::-1]  # নতুনরা উপরে
+
+    start = page * 10
+    end = start + 10
+    chunk = user_items[start:end]
+
+    text = f"📊 মোট ব্যবহারকারী: {total} জন\n"
+    text += f"👥 দেখছেন: {start+1} - {min(end, total)} জন\n"
+    text += "━━━━━━━━━━━━━━\n\n"
+
+    if not chunk:
+        text += "এখনো কেউ ব্যবহার করেনি।"
+        return text, None
+
+    for i, u in enumerate(chunk, start=start+1):
+        username = u.get("username")
+        name = u.get("name") or "নাম নেই"
+        if username:
+            text += f"{i}. {name} - @{username}\n"
+        else:
+            text += f"{i}. {name} - (username নেই)\n"
+
+    markup = InlineKeyboardMarkup()
+    if end < total:
+        markup.add(InlineKeyboardButton("➡️ See More (আরো ১০ জন)", callback_data=f"userlist_{page+1}"))
+    if page > 0:
+        markup.add(InlineKeyboardButton("⬅️ Back", callback_data=f"userlist_{page-1}"))
+    return text, markup
 
 # ================= WELCOME =================
 WELCOME_VARIANTS = [
@@ -455,6 +509,7 @@ def fallback_reply(text):
 
 @bot.message_handler(commands=['start'])
 def start(m):
+    save_user(m.from_user.id, m.from_user.username, m.from_user.first_name)
     welcome = random.choice(WELCOME_VARIANTS)
     greet = random.choice(GREETING_VARIANTS)
     bot.send_message(m.chat.id, f"{greet}\n\n{welcome}", reply_markup=main_menu())
@@ -470,8 +525,30 @@ def check_ai(m):
     else:
         bot.send_message(m.chat.id, "❌ Groq চলছে না। Key চেক করুন। তবে নিজস্ব ব্রেইন দিয়ে বট চলবে।")
 
+@bot.message_handler(commands=['user_list'])
+def user_list_cmd(m):
+    if m.from_user.id != ADMIN_TELEGRAM_ID:
+        return
+    text, markup = get_user_list_text(0)
+    bot.send_message(m.chat.id, text, reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("userlist_"))
+def user_list_page(c):
+    if c.from_user.id != ADMIN_TELEGRAM_ID:
+        bot.answer_callback_query(c.id)
+        return
+    page = int(c.data.split("_")[1])
+    text, markup = get_user_list_text(page)
+    try:
+        bot.edit_message_text(text, c.message.chat.id, c.message.message_id, reply_markup=markup)
+    except:
+        pass
+    bot.answer_callback_query(c.id)
+
 @bot.callback_query_handler(func=lambda c: True)
 def buttons(c):
+    if c.data.startswith("userlist_"):
+        return
     clear_old_buttons(c.message.chat.id, c.message.message_id)
     if c.data == "key":
         bot.send_message(c.message.chat.id, random.choice(KEY_VARIANTS) + FOOTER, reply_markup=main_menu())
@@ -492,6 +569,7 @@ def buttons(c):
 def handle_all(m):
     if not m.text:
         return
+    save_user(m.from_user.id, m.from_user.username, m.from_user.first_name)
     raw = m.text
     text = normalize(raw)
     ai_reply = ask_ai(raw)
