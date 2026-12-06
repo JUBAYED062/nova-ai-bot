@@ -4,6 +4,7 @@ import requests
 import random
 import re
 import json
+import datetime
 from flask import Flask
 import threading
 from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -18,8 +19,26 @@ ADMIN_TELEGRAM_ID = 7262999589
 
 FOOTER = "\n\n━━━━━━━━━━━━━━\n💬 সমস্যা সমাধান না হলে 👉 @jubayed_j1"
 
-# ================= USER TRACKING - NEW =================
+# ================= USER TRACKING =================
 USERS_FILE = "users.json"
+
+def get_interest(text):
+    if not text:
+        return None
+    t = text.lower()
+    if any(w in t for w in ["দাম", "price", "কত", "key", "pro", "premium", "প্রিমিয়াম"]):
+        return "দাম"
+    if any(w in t for w in ["payment", "পেমেন্ট", "বিকাশ", "নগদ", "কিনব", "নিতে চাই", "pay"]):
+        return "Payment"
+    if any(w in t for w in ["setup", "সেটাপ", "হচ্ছে না", "পারছি না", "ভিডিও"]):
+        return "Setup"
+    if any(w in t for w in ["free", "ফ্রি", "trial", "ট্রায়াল"]):
+        return "Trial"
+    if any(w in t for w in ["admin", "অ্যাডমিন", "এডমিন"]):
+        return "Admin"
+    if any(w in t for w in ["diff", "পার্থক্য", "তফাৎ"]):
+        return "পার্থক্য"
+    return None
 
 def load_users():
     try:
@@ -28,21 +47,43 @@ def load_users():
     except:
         return {}
 
-def save_user(user_id, username, name):
+def save_user(user, text=""):
     try:
         users = load_users()
-        users[str(user_id)] = {"username": username, "name": name}
+        uid = str(user.id)
+        now = datetime.datetime.now().strftime("%d %b %Y, %I:%M %p")
+        today = datetime.datetime.now().strftime("%d %b %Y")
+        interest = get_interest(text)
+        if uid not in users:
+            users[uid] = {
+                "id": user.id,
+                "first_name": user.first_name or "",
+                "last_name": user.last_name or "",
+                "username": user.username,
+                "language": user.language_code or "জানা নেই",
+                "join_date": today,
+                "last_active": now,
+                "interest": interest or "এখনো কিছু জিজ্ঞেস করেনি"
+            }
+        else:
+            users[uid]["first_name"] = user.first_name or users[uid].get("first_name", "")
+            users[uid]["last_name"] = user.last_name or users[uid].get("last_name", "")
+            users[uid]["username"] = user.username or users[uid].get("username")
+            users[uid]["language"] = user.language_code or users[uid].get("language", "জানা নেই")
+            users[uid]["last_active"] = now
+            if interest:
+                users[uid]["interest"] = interest
         with open(USERS_FILE, "w", encoding="utf-8") as f:
             json.dump(users, f, ensure_ascii=False)
     except:
         pass
 
+# --- NEW: লিস্টে শুধু নামের বাটন ---
 def get_user_list_text(page=0):
     users = load_users()
     total = len(users)
     user_items = list(users.values())
-    user_items = user_items[::-1]  # নতুনরা উপরে
-
+    user_items = user_items[::-1]
     start = page * 10
     end = start + 10
     chunk = user_items[start:end]
@@ -50,24 +91,44 @@ def get_user_list_text(page=0):
     text = f"📊 মোট ব্যবহারকারী: {total} জন\n"
     text += f"👥 দেখছেন: {start+1} - {min(end, total)} জন\n"
     text += "━━━━━━━━━━━━━━\n\n"
-
-    if not chunk:
-        text += "এখনো কেউ ব্যবহার করেনি।"
-        return text, None
-
-    for i, u in enumerate(chunk, start=start+1):
-        username = u.get("username")
-        name = u.get("name") or "নাম নেই"
-        if username:
-            text += f"{i}. {name} - @{username}\n"
-        else:
-            text += f"{i}. {name} - (username নেই)\n"
+    text += "👇 যার তথ্য দেখতে চাও, তার নামে চাপ দাও:"
 
     markup = InlineKeyboardMarkup()
-    if end < total:
-        markup.add(InlineKeyboardButton("➡️ See More (আরো ১০ জন)", callback_data=f"userlist_{page+1}"))
+    for u in chunk:
+        full_name = f"{u.get('first_name','')} {u.get('last_name','')}".strip() or "নাম নেই"
+        username = u.get("username")
+        btn_text = f"{full_name} (@{username})" if username else full_name
+        markup.add(InlineKeyboardButton(btn_text, callback_data=f"user_{u.get('id')}_{page}"))
+
+    nav = []
     if page > 0:
-        markup.add(InlineKeyboardButton("⬅️ Back", callback_data=f"userlist_{page-1}"))
+        nav.append(InlineKeyboardButton("⬅️ Back", callback_data=f"userlist_{page-1}"))
+    if end < total:
+        nav.append(InlineKeyboardButton("➡️ See More", callback_data=f"userlist_{page+1}"))
+    if nav:
+        markup.row(*nav)
+    return text, markup
+
+# --- NEW: একজনের ডিটেইলস ---
+def get_user_detail_text(user_id, page=0):
+    users = load_users()
+    u = users.get(str(user_id))
+    if not u:
+        return "ইউজার পাওয়া যায়নি।", None
+    full_name = f"{u.get('first_name','')} {u.get('last_name','')}".strip() or "নাম নেই"
+    username = u.get("username")
+    uname = f"@{username}" if username else "(username নেই)"
+    text = f"👤 {full_name}\n"
+    text += "━━━━━━━━━━━━━━\n\n"
+    text += f"📛 নাম: {full_name}\n"
+    text += f"🔗 ইউজারনেম: {uname}\n"
+    text += f"🆔 ID: {u.get('id')}\n"
+    text += f"🌐 ভাষা: {u.get('language')}\n"
+    text += f"📅 Join: {u.get('join_date')}\n"
+    text += f"🕒 Last Active: {u.get('last_active')}\n"
+    text += f"🎯 Interest: {u.get('interest')}\n"
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("⬅️ লিস্টে ফিরে যাও", callback_data=f"userlist_{page}"))
     return text, markup
 
 # ================= WELCOME =================
@@ -314,135 +375,52 @@ def has_any(text, words):
 
 NOVA_KNOWLEDGE = """
 Nova AI হলো একটি Premium AI অ্যাপ। এটা শুধু চ্যাট করার অ্যাপ না, এটা দিয়ে অনেক কাজ করা যায়।
-
 Nova AI দিয়ে যা যা করা যায়:
-- 📱 মোবাইল কন্ট্রোল: মোবাইলের অনেক কাজ AI দিয়ে করানো যায়
-- 📱 অ্যাপস বিল্ডিং: নিজের আইডিয়া দিয়ে অ্যাপ বানানো যায়, কোড না জানলেও
-- 🌐 ওয়েবসাইট বিল্ডিং: বিজনেস / পার্সোনাল / পোর্টফোলিও ওয়েবসাইট বানানো যায়
-- 📓 ডায়েরি সেভ: নিজের ডায়েরি / নোট / মনের কথা সেভ করে রাখা যায়
-- ✍️ লেখালেখি: গল্প, ক্যাপশন, পোস্ট, স্ক্রিপ্ট, CV, অ্যাসাইনমেন্ট লেখা যায়
-- 🎨 ছবি বানানো: আইডিয়া বললেই ছবি বানিয়ে দেয়
-- 💻 কোডিং: কোড লেখা, কোড ঠিক করা
-- 📚 পড়াশোনা: যেকোনো বিষয় সহজ করে বুঝিয়ে দেয়
-- 💬 কথা বলা / চ্যাট: যেকোনো প্রশ্নের উত্তর, বন্ধুর মতো কথা বলা
-- 🎬 ভিডিও স্ক্রিপ্ট, TikTok ক্যাপশন, বিজনেস আইডিয়া
-
-- Key: ১ মাস ৫০৳, ৩ মাস ১২০৳, ১ বছর ৩০০৳ - বেসিক ব্যবহার, সীমিত সময়
-- Pro: ১ মাস ৯৯৳, ৩ মাস ১৯৯৳, ১ বছর ৪৯৯৳, Pro নিলে Key ফ্রি, সব Premium ফাংশন, বেশি সময়
+- 📱 মোবাইল কন্ট্রোল, 📱 অ্যাপস বিল্ডিং, 🌐 ওয়েবসাইট বিল্ডিং, 📓 ডায়েরি সেভ, ✍️ লেখালেখি, 🎨 ছবি বানানো, 💻 কোডিং, 📚 পড়াশোনা, 💬 কথা বলা
+- Key: ১ মাস ৫০৳, ৩ মাস ১২০৳, ১ বছর ৩০০৳
+- Pro: ১ মাস ৯৯৳, ৩ মাস ১৯৯৳, ১ বছর ৪৯৯৳, Pro নিলে Key ফ্রি
 - Payment: বিকাশ / নগদ Send Money, স্ক্রিনশট Admin @jubayed_j1 কে দিতে হবে
 - Setup: TikTok এ ভিডিও আছে: https://www.tiktok.com/@novaai.official062?_r=1&_t=ZS-9C0LqOHjh12
 - Trial: Key নিলে নতুন অ্যাকাউন্টে ১ দিন ফ্রি Premium
-- দাম ফিক্সড, ২ দিন পরে নিলেও একই থাকবে
-- প্রাইভেসি: সম্পূর্ণ প্রাইভেট, বাসায় কেউ জানবে না
 """
 
 def local_brain_answer(user_text):
     t = normalize(user_text)
-    # 1. ADMIN সবার আগে - "কি কি বললে" থাকলেও এডমিনই ধরবে
     if has_any(t, ["এডমিন", "অ্যাডমিন", "admin"]):
         return random.choice(ADMIN_VARIANTS)
     if has_any(t, ["কি কি", "কি করতে", "কি করা", "কি কাজ", "কি হবে", "কি পাবো", "কি সুবিধা", "কি ফিচার", "কি আছে", "করতে পারবো", "করতে পারব", "করা যায়", "দিয়ে কি", "কি কি করতে", "কি কি করা", "কাজ কি"]):
         return """🤖 Nova AI দিয়ে আপনি অনেক কিছু করতে পারবেন। এটা শুধু চ্যাট করার অ্যাপ না।
 
-**📱 মোবাইল কন্ট্রোল:**
-মোবাইলের অনেক কাজ AI দিয়ে করাতে পারবেন।
-
-**📱 অ্যাপস বিল্ডিং:**
-নিজের আইডিয়া বললেই অ্যাপ বানিয়ে দিবে। কোড জানা লাগবে না।
-
-**🌐 ওয়েবসাইট বিল্ডিং:**
-বিজনেস, পার্সোনাল বা পোর্টফোলিও ওয়েবসাইট বানাতে পারবেন।
-
-**📓 ডায়েরি সেভ:**
-আপনার ডায়েরি, নোট, মনের কথা সেভ করে রাখতে পারবেন। পরে আবার দেখতে পারবেন।
-
-**✍️ আরো যা পারবেন:**
-- গল্প, ক্যাপশন, স্ক্রিপ্ট, CV, অ্যাসাইনমেন্ট লেখা
-- ছবি বানানো
-- কোড লেখা ও ঠিক করা
-- পড়াশোনার যেকোনো বিষয় সহজ করে বোঝা
-- বিজনেস আইডিয়া, TikTok ক্যাপশন
+**📱 মোবাইল কন্ট্রোল:** মোবাইলের অনেক কাজ AI দিয়ে করাতে পারবেন।
+**📱 অ্যাপস বিল্ডিং:** নিজের আইডিয়া বললেই অ্যাপ বানিয়ে দিবে। কোড জানা লাগবে না।
+**🌐 ওয়েবসাইট বিল্ডিং:** বিজনেস, পার্সোনাল বা পোর্টফোলিও ওয়েবসাইট বানাতে পারবেন।
+**📓 ডায়েরি সেভ:** আপনার ডায়েরি, নোট, মনের কথা সেভ করে রাখতে পারবেন।
+**✍️ আরো যা পারবেন:** গল্প, ক্যাপশন, স্ক্রিপ্ট, CV, অ্যাসাইনমেন্ট, ছবি বানানো, কোডিং, পড়াশোনা
 
 **🔑 Key নিলে:** বেসিক ব্যবহার, সীমিত সময়
-**👑 Pro নিলে:** সব Premium ফাংশন, এক্সট্রা ফেসিলিটি, অনেক বেশি সময়, সাথে Key ফ্রি
-
-আপনি কোনটা দিয়ে শুরু করতে চান বলুন - অ্যাপ বানানো, ওয়েবসাইট, নাকি ডায়েরি? আমি দামসহ বুঝিয়ে দিচ্ছি।"""
+**👑 Pro নিলে:** সব Premium ফাংশন, অনেক বেশি সময়, সাথে Key ফ্রি"""
     if has_any(t, ["অ্যাপ", "app", "এপ"]):
-        return """📱 হ্যাঁ, Nova AI দিয়ে অ্যাপ বানানো যায়।
-
-আপনি শুধু বলবেন কেমন অ্যাপ চান - যেমন "আমার একটা দোকানের হিসাবের অ্যাপ লাগবে" - AI সেটা বানিয়ে দিবে। কোড জানা লাগবে না।
-
-এই সুবিধা পুরোপুরি পেতে Pro নিলে ভালো হবে, কারণ Pro তে সব Premium ফাংশন খোলা থাকে। Pro নিলে Key ফ্রি।
-
-আপনি কি অ্যাপ বানানোর জন্য নিতে চান?"""
+        return """📱 হ্যাঁ, Nova AI দিয়ে অ্যাপ বানানো যায়। আপনি শুধু বলবেন কেমন অ্যাপ চান - AI সেটা বানিয়ে দিবে। কোড জানা লাগবে না। Pro নিলে সব ফিচার পাবেন, সাথে Key ফ্রি।"""
     if has_any(t, ["ওয়েবসাইট", "website", "ওয়েব"]):
-        return """🌐 হ্যাঁ, Nova AI দিয়ে ওয়েবসাইট বানানো যায়।
-
-বিজনেসের জন্য, পার্সোনাল পোর্টফোলিও, দোকানের জন্য - যেকোনো ওয়েবসাইট আইডিয়া বললেই বানিয়ে দিবে।
-
-Pro নিলে সব ফিচার পাবেন, সাথে Key ফ্রি। আপনি কেমন ওয়েবসাইট বানাতে চান বলুন?"""
+        return """🌐 হ্যাঁ, Nova AI দিয়ে ওয়েবসাইট বানানো যায়। বিজনেস, পার্সোনাল পোর্টফোলিও - যেকোনো ওয়েবসাইট আইডিয়া বললেই বানিয়ে দিবে। Pro নিলে সব ফিচার পাবেন, সাথে Key ফ্রি।"""
     if has_any(t, ["ডায়েরি", "diary", "ডায়রি", "নোট", "সেভ"]):
-        return """📓 হ্যাঁ, Nova AI তে ডায়েরি সেভ করা যায়।
-
-আপনার মনের কথা, দিনের ঘটনা, নোট - সব লিখে সেভ করে রাখতে পারবেন। পরে যখন চাইবেন, তখন আবার দেখতে পারবেন। সম্পূর্ণ প্রাইভেট থাকবে, কেউ দেখতে পারবে না।"""
+        return """📓 হ্যাঁ, Nova AI তে ডায়েরি সেভ করা যায়। আপনার মনের কথা, দিনের ঘটনা, নোট - সব লিখে সেভ করে রাখতে পারবেন। সম্পূর্ণ প্রাইভেট থাকবে।"""
     if has_any(t, ["মোবাইল", "কন্ট্রোল", "control"]):
-        return """📱 হ্যাঁ, Nova AI দিয়ে মোবাইল কন্ট্রোলের অনেক কাজ করা যায়।
-
-মোবাইলের কাজগুলো AI দিয়ে সহজে করাতে পারবেন। Pro নিলে এই সুবিধাগুলো পুরোপুরি পাবেন।"""
+        return """📱 হ্যাঁ, Nova AI দিয়ে মোবাইল কন্ট্রোলের অনেক কাজ করা যায়। Pro নিলে এই সুবিধাগুলো পুরোপুরি পাবেন।"""
     if has_any(t, ["কেন নিব", "কেন নেব", "লাভ কি", "কেন নেওয়া"]):
-        return "Pro নিলে আপনার লাভ হলো - অ্যাপ বানানো, ওয়েবসাইট বানানো, ডায়েরি সেভ, ছবি বানানো, কোডিং - সব Premium ফাংশন খুলে যাবে, বেশি সময় ব্যবহার করতে পারবেন, আর Key এর জন্য আলাদা টাকা দিতে হবে না। বেসিক চাইলে শুধু Key নিতে পারেন।"
+        return "Pro নিলে আপনার লাভ হলো - অ্যাপ বানানো, ওয়েবসাইট বানানো, ডায়েরি সেভ, ছবি বানানো, কোডিং - সব Premium ফাংশন খুলে যাবে, বেশি সময় ব্যবহার করতে পারবেন, আর Key এর জন্য আলাদা টাকা দিতে হবে না।"
     if has_any(t, ["এটা কি", "এইটা কি", "নোভা কি", "nova কি", "কিসের", "কোন অ্যাপ"]):
-        return "Nova AI হলো একটি Premium AI অ্যাপ। এটা দিয়ে অ্যাপ বানানো, ওয়েবসাইট বানানো, ডায়েরি সেভ করা, মোবাইল কন্ট্রোল, ছবি বানানো, লেখালেখি, পড়াশোনা - সব করা যায়। Key নিয়ে বেসিক ব্যবহার করা যায়, আর Pro নিলে সব Premium সুবিধা পাওয়া যায়। দাম, Payment, Setup - যেকোনো বিষয়ে জিজ্ঞেস করতে পারেন।"
+        return "Nova AI হলো একটি Premium AI অ্যাপ। এটা দিয়ে অ্যাপ বানানো, ওয়েবসাইট বানানো, ডায়েরি সেভ করা, মোবাইল কন্ট্রোল, ছবি বানানো, লেখালেখি, পড়াশোনা - সব করা যায়।"
     return None
 
-# ================= GROQ - gpt-oss-120b =================
 def ask_groq(user_text):
     if not GROQ_KEY:
         return None
     try:
         url = "https://api.groq.com/openai/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {GROQ_KEY}",
-            "Content-Type": "application/json"
-        }
-        prompt = f"""
-তুমি Nova AI এর Nova Support। মানুষের মতো করে, বাংলায়, "আপনি" বলে কথা বলো।
-
-=== সবচেয়ে জরুরি নিয়ম - প্রশ্ন বুঝে উত্তর দাও ===
-1. ইউজার যা জিজ্ঞেস করেছে, ঠিক সেটারই উত্তর দিবে। অন্য টপিকের উত্তর দিবে না।
-2. প্রশ্নে যদি ২টা অংশ থাকে, যেমন "এডমিনের সাথে কিভাবে কথা বলব এবং কি কি বললে বুঝবে" - তাহলে ২টারই উত্তর দিবে। ১টা বাদ দিবে না।
-3. প্রশ্নে "কি কি" থাকলেই ফিচারের লিস্ট দিবে না। আগে দেখবে প্রশ্নটা কিসের ব্যাপারে। এডমিনের ব্যাপারে হলে এডমিনের উত্তর দিবে, দামের ব্যাপারে হলে দামের উত্তর দিবে।
-4. ভুল বানান, বাংলিশ, অর্ধেক লেখা - সব বুঝবে। কখনো "বুঝিনি" বলবে না।
-5. কখনো নিজেকে ChatGPT / Gemini / Google / GPT / Groq / Llama বলবে না। তুমি Nova AI এর Nova Support।
-
-=== লুকানো মানে বোঝা ===
-- "আমি এই AI দিয়ে কি কি করতে পারবো" -> ফিচার জানতে চাওয়া। মোবাইল কন্ট্রোল, অ্যাপস বিল্ডিং, ওয়েবসাইট বিল্ডিং, ডায়েরি সেভ সহ বিস্তারিত বলো।
-- "আমার বাসায় কেউ জানে না, লুকিয়ে নিতে পারবো?" -> প্রাইভেসির প্রশ্ন। উত্তর: সম্পূর্ণ প্রাইভেট, কেউ জানবে না।
-- "২ দিন পরে নিলে কি দাম বেড়ে যাবে?" -> উত্তর: না, দাম ফিক্সড, একই থাকবে।
-- "ভয় পাচ্ছি, টাকা দিয়ে ধরা খাবো?" -> প্রথমে সান্ত্বনা দাও, তারপর Trial এর কথা বলো।
-- "টাকা নাই" -> লজ্জা দিবে না। বলবে যখন পারবেন তখন নিবেন।
-- "তুমি কে / আপনার নাম কি" -> শুধু তখনই পরিচয় দিবে, যখন স্পষ্টভাবে তোমার পরিচয় জিজ্ঞেস করবে।
-
-=== নিয়ম ===
-1. সম্পূর্ণ বাংলায়, "আপনি" বলে কথা বলবে।
-2. ব্যবসার বাইরের প্রশ্ন আসলে ভদ্রভাবে Nova AI তে ফিরিয়ে আনবে।
-3. ছোট প্রশ্নে 3-5 লাইন। ফিচার / "কি কি করতে পারবো" জিজ্ঞেস করলে বিস্তারিত বলবে।
-4. অ্যাডমিনকে মেসেজ দিতে চাইলে: {ADMIN_ID} তে চাপ দিন -> Start দিন -> সমস্যাটা লিখে পাঠান।
-5. দাম ফিক্সড।
-6. মিথ্যা তথ্য দিবে না। না জানলে অ্যাডমিনকে জিজ্ঞেস করতে বলবে।
-7. Payment এর নাম্বার বানিয়ে দিবে না।
-
-=== সঠিক তথ্য ===
-{NOVA_KNOWLEDGE}
-
-ইউজারের প্রশ্ন: {user_text}
-"""
-        payload = {
-            "model": "openai/gpt-oss-120b",
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.7,
-            "max_tokens": 900
-        }
+        headers = {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}
+        prompt = f"""তুমি Nova AI এর Nova Support। বাংলায়, "আপনি" বলে কথা বলো। কখনো নিজেকে ChatGPT / Gemini / Google / GPT / Groq বলবে না। ইউজার যা জিজ্ঞেস করেছে ঠিক সেটারই উত্তর দিবে।\n=== সঠিক তথ্য ===\n{NOVA_KNOWLEDGE}\nইউজারের প্রশ্ন: {user_text}"""
+        payload = {"model": "openai/gpt-oss-120b", "messages": [{"role": "user", "content": prompt}], "temperature": 0.7, "max_tokens": 900}
         r = requests.post(url, headers=headers, json=payload, timeout=30)
         data = r.json()
         if 'choices' in data and len(data['choices']) > 0:
@@ -452,44 +430,42 @@ def ask_groq(user_text):
         return None
 
 def ask_ai(user_text):
-    # Groq অনলাইন থাকলে সবার আগে Groq - প্রশ্ন বুঝে উত্তর দিবে
     groq_reply = ask_groq(user_text)
     if groq_reply:
         return groq_reply
-    # Groq না চললে শুধু তখন local brain
     return local_brain_answer(user_text)
 
 def fallback_reply(text):
-    who_phrases = ["তুমি কে", "আপনি কে", "তোমার নাম", "আপনার নাম", "কে তুমি", "কে আপনি", "পরিচয় কি", "তুমি কি মানুষ", "আপনি কি মানুষ", "তুমি কি রোবট", "আপনি কি রোবট", "who are you", "your name", "tumi ke", "tomar nam", "apni ke"]
+    who_phrases = ["তুমি কে", "আপনি কে", "তোমার নাম", "আপনার নাম", "কে তুমি", "কে আপনি", "পরিচয় কি", "who are you", "your name", "tumi ke", "tomar nam", "apni ke"]
     if has_any(text, who_phrases):
         return random.choice(WHO_VARIANTS)
-    if has_any(text, ["লুকিয়ে", "লুকাই", "কেউ জান", "কেউ জানতে", "গোপন", "জানতে পারবে", "বাসায় কেউ", "বাসায় জানে"]):
+    if has_any(text, ["লুকিয়ে", "লুকাই", "কেউ জান", "গোপন", "বাসায় কেউ"]):
         return random.choice(PRIVACY_VARIANTS)
-    if has_any(text, ["দাম বেড়ে", "দাম বাড়বে", "দাম বাড়ে", "পরে নিলে", "২ দিন পরে", "2 দিন পরে", "দুই দিন পরে", "দাম একই"]):
+    if has_any(text, ["দাম বেড়ে", "দাম বাড়বে", "পরে নিলে", "২ দিন পরে", "2 দিন পরে", "দাম একই"]):
         return random.choice(PRICE_CHANGE_VARIANTS)
-    if has_any(text, ["পরে নিব", "পরে নেব", "পরে জানাব", "ভেবে দেখ", "ভেবে জানাব", "কালকে", "আগামীকাল", "সময় লাগবে"]):
+    if has_any(text, ["পরে নিব", "পরে নেব", "ভেবে দেখ", "কালকে", "আগামীকাল"]):
         return random.choice(LATER_VARIANTS)
     if has_any(text, ["ভয়", "ধরা খাই", "গ্যারান্টি"]):
         return random.choice(GUARANTEE_VARIANTS)
-    if has_any(text, ["টাকা নাই", "টাকা নেই", "টাকা ছাড়া", "হাতে টাকা"]):
+    if has_any(text, ["টাকা নাই", "টাকা নেই", "টাকা ছাড়া"]):
         return random.choice(NO_MONEY_VARIANTS)
-    if has_any(text, ["আসল", "ফেক", "fake", "বিশ্বাস", "ভরসা", "মেরে দিবে", "ঠক", "প্রতারণা", "আগে কেউ", "কেউ নিয়েছে"]):
+    if has_any(text, ["আসল", "ফেক", "fake", "বিশ্বাস", "ঠক", "প্রতারণা"]):
         return random.choice(TRUST_VARIANTS)
-    if has_any(text, ["কম হবে", "কমান", "ডিসকাউন্ট", "discount", "একটু কম", "দাম বেশি"]):
+    if has_any(text, ["কম হবে", "কমান", "ডিসকাউন্ট", "discount", "দাম বেশি"]):
         return random.choice(BARGAIN_VARIANTS)
     if has_any(text, ["ফেরত", "refund", "রিফান্ড", "টাকা ফেরত", "বাতিল"]):
         return random.choice(REFUND_VARIANTS)
     if has_any(text, ["কতদিন", "কত দিন", "মেয়াদ", "কবে শেষ"]):
         return random.choice(DURATION_VARIANTS)
-    if has_any(text, ["কিভাবে মেসেজ", "কেমনে মেসেজ", "মেসেজ দিব", "কি বলব", "কি লিখব", "কিভাবে যোগাযোগ"]):
+    if has_any(text, ["কিভাবে মেসেজ", "কেমনে মেসেজ", "মেসেজ দিব", "কি বলব", "কি লিখব"]):
         return random.choice(ADMIN_VARIANTS)
-    if has_any(text, ["পার্থক্য", "তফাৎ", "সুবিধা", "কোনটা ভালো", "কোনটা নিবো", "লাভ কি", "কি পাবো", "ফেসিলিটি", "ফাংশন"]):
+    if has_any(text, ["পার্থক্য", "তফাৎ", "কোনটা ভালো", "কোনটা নিবো", "লাভ কি", "কি পাবো"]):
         return random.choice(DIFFERENCE_VARIANTS)
-    if has_any(text, ["দাম", "price", "কত", "খরচ", "টাকা", "key", "চাবি", "premium", "প্রিমিয়াম", "pro"]):
+    if has_any(text, ["দাম", "price", "কত", "খরচ", "টাকা", "key", "premium", "প্রিমিয়াম", "pro"]):
         return random.choice(KEY_VARIANTS)
-    if has_any(text, ["payment", "পেমেন্ট", "কিনবো", "কিনতে", "বিকাশ", "নগদ", "নিবো", "নিতে চাই", "অর্ডার"]):
+    if has_any(text, ["payment", "পেমেন্ট", "কিনবো", "কিনতে", "বিকাশ", "নগদ", "নিবো", "নিতে চাই"]):
         return random.choice(PAYMENT_VARIANTS)
-    if has_any(text, ["setup", "সেটাপ", "হচ্ছে না", "পারছি না", "আটকে", "ভিডিও", "টিকটক", "সমস্যা"]):
+    if has_any(text, ["setup", "সেটাপ", "হচ্ছে না", "পারছি না", "আটকে", "ভিডিও", "টিকটক"]):
         return random.choice(SETUP_VARIANTS).format(link=TIKTOK_LINK)
     if has_any(text, ["free", "ফ্রি", "trial", "ট্রায়াল", "টেস্ট"]):
         return random.choice(TRIAL_VARIANTS)
@@ -509,7 +485,7 @@ def fallback_reply(text):
 
 @bot.message_handler(commands=['start'])
 def start(m):
-    save_user(m.from_user.id, m.from_user.username, m.from_user.first_name)
+    save_user(m.from_user, "/start")
     welcome = random.choice(WELCOME_VARIANTS)
     greet = random.choice(GREETING_VARIANTS)
     bot.send_message(m.chat.id, f"{greet}\n\n{welcome}", reply_markup=main_menu())
@@ -545,10 +521,26 @@ def user_list_page(c):
         pass
     bot.answer_callback_query(c.id)
 
+@bot.callback_query_handler(func=lambda c: c.data.startswith("user_"))
+def user_detail_page(c):
+    if c.from_user.id != ADMIN_TELEGRAM_ID:
+        bot.answer_callback_query(c.id)
+        return
+    try:
+        parts = c.data.split("_")
+        user_id = parts[1]
+        page = int(parts[2]) if len(parts) > 2 else 0
+        text, markup = get_user_detail_text(user_id, page)
+        bot.edit_message_text(text, c.message.chat.id, c.message.message_id, reply_markup=markup)
+    except:
+        pass
+    bot.answer_callback_query(c.id)
+
 @bot.callback_query_handler(func=lambda c: True)
 def buttons(c):
-    if c.data.startswith("userlist_"):
+    if c.data.startswith("userlist_") or c.data.startswith("user_"):
         return
+    save_user(c.from_user, c.data)
     clear_old_buttons(c.message.chat.id, c.message.message_id)
     if c.data == "key":
         bot.send_message(c.message.chat.id, random.choice(KEY_VARIANTS) + FOOTER, reply_markup=main_menu())
@@ -569,7 +561,7 @@ def buttons(c):
 def handle_all(m):
     if not m.text:
         return
-    save_user(m.from_user.id, m.from_user.username, m.from_user.first_name)
+    save_user(m.from_user, m.text)
     raw = m.text
     text = normalize(raw)
     ai_reply = ask_ai(raw)
