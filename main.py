@@ -591,6 +591,8 @@ def start(m):
 
 @bot.message_handler(commands=['check'])
 def check_ai(m):
+    if not is_admin(m.from_user.id):
+        return
     if not GROQ_KEY:
         bot.send_message(m.chat.id, "❌ GROQ_API_KEY পাওয়া যায়নি। Render এ Key দেওয়া নেই।")
         return
