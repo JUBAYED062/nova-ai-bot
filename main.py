@@ -766,10 +766,29 @@ app = Flask(__name__)
 def home():
     return "Bot is Running!"
 
-def run_bot():
-    bot.polling(non_stop=True)
+@app.route('/health')
+def health():
+    return f"ok restarts={BOT_STATE['restarts']} last_error={BOT_STATE['last_error']}"
 
-threading.Thread(target=run_bot).start()
+BOT_STATE = {"restarts": 0, "last_error": "", "last_start": 0}
+
+def run_bot():
+    # If polling stops for any reason (network error, Telegram 409 conflict, etc.), start it again by itself.
+    while True:
+        try:
+            BOT_STATE["last_start"] = time.time()
+            try:
+                bot.remove_webhook()
+            except Exception:
+                pass
+            bot.infinity_polling(timeout=30, long_polling_timeout=30, skip_pending=False)
+        except BaseException as e:
+            BOT_STATE["last_error"] = repr(e)[:200]
+            print("polling stopped:", repr(e), flush=True)
+        BOT_STATE["restarts"] += 1
+        time.sleep(5)
+
+threading.Thread(target=run_bot, daemon=True).start()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
