@@ -19,7 +19,7 @@ DOWNLOAD_LINK = "https://jubayed062.github.io/nova-admin-panel/download.html"
 ADMIN_ID = "@jubayed_j1"
 ADMIN_TELEGRAM_ID = 7262999589
 
-FOOTER = "\n\n━━━━━━━━━━━━━━\n💬 সমস্যা সমাধান না হলে 👉 @jubayed_j1"
+FOOTER = ""  # contact line removed; the admin ID is shown only by the Admin button / when the user asks for the admin
 
 # ================= SMALL HELPERS =================
 USERS_LOCK = threading.Lock()
@@ -52,6 +52,7 @@ def clean_reply(t):
 
 # ================= USER TRACKING =================
 USERS_FILE = "users.json"
+BACKUP = {"dirty": False, "msg_id": None}
 
 def get_interest(text):
     if not text:
@@ -111,6 +112,7 @@ def save_user(user, text=""):
         users[uid]["msg_count"] = users[uid].get("msg_count", 0) + 1
         with open(USERS_FILE, "w", encoding="utf-8") as f:
             json.dump(users, f, ensure_ascii=False)
+        BACKUP["dirty"] = True
     except:
         pass
 
@@ -771,6 +773,67 @@ def home():
 @app.route('/health')
 def health():
     return f"ok restarts={BOT_STATE['restarts']} last_error={BOT_STATE['last_error']}"
+
+# ===== User data backup: Render's disk is erased on every deploy, so users.json is kept
+# as a file pinned in the admin's own chat with the bot, and restored from there at start. =====
+def restore_users():
+    try:
+        if os.path.exists(USERS_FILE) and load_users():
+            return
+        pm = bot.get_chat(ADMIN_TELEGRAM_ID).pinned_message
+        if pm and pm.document and pm.document.file_name == USERS_FILE:
+            fi = bot.get_file(pm.document.file_id)
+            data = bot.download_file(fi.file_path)
+            json.loads(data.decode("utf-8"))
+            with open(USERS_FILE, "wb") as f:
+                f.write(data)
+            BACKUP["msg_id"] = pm.message_id
+            print("users restored from backup", flush=True)
+    except Exception as e:
+        print("restore failed:", repr(e), flush=True)
+
+def backup_users():
+    try:
+        with USERS_LOCK:
+            if not os.path.exists(USERS_FILE):
+                return
+            with open(USERS_FILE, "rb") as f:
+                raw = f.read()
+        if len(load_users()) == 0:
+            return
+        import io
+        buf = io.BytesIO(raw)
+        buf.name = USERS_FILE
+        sent = bot.send_document(ADMIN_TELEGRAM_ID, buf, caption="🗂 User data backup (auto). Do not delete.", disable_notification=True)
+        try:
+            bot.pin_chat_message(ADMIN_TELEGRAM_ID, sent.message_id, disable_notification=True)
+        except Exception:
+            pass
+        old_id = BACKUP.get("msg_id")
+        if old_id:
+            try:
+                bot.delete_message(ADMIN_TELEGRAM_ID, old_id)
+            except Exception:
+                pass
+        for extra in (sent.message_id + 1,):
+            try:
+                bot.delete_message(ADMIN_TELEGRAM_ID, extra)  # the "pinned" notice
+            except Exception:
+                pass
+        BACKUP["msg_id"] = sent.message_id
+    except Exception as e:
+        BACKUP["dirty"] = True
+        print("backup failed:", repr(e), flush=True)
+
+def backup_loop():
+    while True:
+        time.sleep(300)
+        if BACKUP["dirty"]:
+            BACKUP["dirty"] = False
+            backup_users()
+
+restore_users()
+threading.Thread(target=backup_loop, daemon=True).start()
 
 BOT_STATE = {"restarts": 0, "last_error": "", "last_start": 0}
 
