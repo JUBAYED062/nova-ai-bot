@@ -861,6 +861,7 @@ def reply_target_button(c):
 # =====================================================================================
 import io as _cio
 from datetime import datetime as _cdt, timedelta as _ctd, timezone as _ctz
+from telebot import types as _tt
 
 def _env_int(name, default=None):
     try:
@@ -879,6 +880,8 @@ CH_BK_LOCK = threading.Lock()
 CH_DATA = {"v": 1, "next_id": 1, "schedules": [], "posts": []}
 CH_BK = {"dirty": False, "msg_id": None, "last_err": "", "last": 0}
 CH_STATE = {}                                  # admin's current step (in memory only)
+CH_ALBUMS = {}                                 # album pieces being collected
+CH_ALB_LOCK = threading.Lock()
 CH_LINK = ("https://t.me/" + CHANNEL.lstrip("@")) if str(CHANNEL).startswith("@") else None
 _B = InlineKeyboardButton
 
@@ -1115,12 +1118,20 @@ def ch_parse_time_any(text):
     return None
 
 # ---------------- sending + failure handling ----------------
+def _ch_media_group(al):
+    cls = {"photo": _tt.InputMediaPhoto, "video": _tt.InputMediaVideo, "document": _tt.InputMediaDocument, "audio": _tt.InputMediaAudio}
+    cap = al.get("caption") or None
+    return [cls[x["t"]](x["id"], caption=(cap if i == 0 else None)) for i, x in enumerate(al["items"])]
+
 def _ch_do_send(it):
+    """returns the list of message ids created in the channel"""
     quiet = not it["opts"].get("snd", True)
     if it["kind"] == "poll":
         p = it["poll"]
-        return bot.send_poll(CHANNEL, p["q"], p["opts"], is_anonymous=True, allows_multiple_answers=bool(p.get("multi")), disable_notification=quiet).message_id
-    return bot.copy_message(CHANNEL, it["src_chat"], it["src_msg"], disable_notification=quiet).message_id
+        return [bot.send_poll(CHANNEL, p["q"], p["opts"], is_anonymous=True, allows_multiple_answers=bool(p.get("multi")), disable_notification=quiet).message_id]
+    if it["kind"] == "album":
+        return [x.message_id for x in bot.send_media_group(CHANNEL, _ch_media_group(it["album"]), disable_notification=quiet)]
+    return [bot.copy_message(CHANNEL, it["src_chat"], it["src_msg"], disable_notification=quiet).message_id]
 
 def _ch_broadcast(it):
     users = load_users()
@@ -1129,6 +1140,8 @@ def _ch_broadcast(it):
         try:
             if it["kind"] == "poll":
                 bot.send_message(u.get("id"), "🗳 " + it["poll"]["q"] + "\n" + "\n".join("• " + o for o in it["poll"]["opts"]))
+            elif it["kind"] == "album":
+                bot.send_media_group(u.get("id"), _ch_media_group(it["album"]))
             else:
                 bot.copy_message(u.get("id"), it["src_chat"], it["src_msg"])
             ok += 1
@@ -1147,19 +1160,20 @@ def ch_try_send(iid):
         ch_save()
     ch_backup_now()                      # state is saved BEFORE sending, so a crash can never cause a double post
     try:
-        mid = _ch_do_send(it)
+        mids = _ch_do_send(it)
     except Exception as e:
         ch_handle_fail(iid, e)
         return
-    ch_after_success(iid, mid)
+    ch_after_success(iid, mids)
 
-def ch_after_success(iid, mid):
+def ch_after_success(iid, mids):
     notes = []
+    mid = mids[0]
     with CH_LOCK:
         it = dict(ch_get(iid) or {})
     if not it:
         return
-    post = {"mid": mid, "label": it["label"], "ts": int(time.time()), "ptype": it.get("ptype", "other"), "pinned": False}
+    post = {"mid": mid, "mids": list(mids), "label": it["label"], "ts": int(time.time()), "ptype": it.get("ptype", "other"), "pinned": False}
     if it["opts"].get("pin"):
         try:
             bot.pin_chat_message(CHANNEL, mid, disable_notification=True)
@@ -1317,6 +1331,57 @@ def ch_ptype(m):
     ct = m.content_type
     return "text" if ct == "text" else ("caption" if ct in ("photo", "video", "document", "audio", "voice", "animation") else "other")
 
+def _ch_media_of(m):
+    ct = m.content_type
+    if ct == "photo":
+        return "photo", m.photo[-1].file_id
+    if ct in ("video", "document", "audio"):
+        return ct, getattr(m, ct).file_id
+    return None, None
+
+def ch_album_add(m):
+    uid, gid = m.from_user.id, m.media_group_id
+    t, fid = _ch_media_of(m)
+    if not t:
+        bot.send_message(m.chat.id, "⚠️ অ্যালবামে শুধু ছবি, ভিডিও, ফাইল বা অডিও দেওয়া যায়।")
+        return
+    with CH_ALB_LOCK:
+        a = CH_ALBUMS.setdefault((uid, gid), {"items": [], "caption": "", "chat": m.chat.id, "timer": None})
+        a["items"].append((m.message_id, t, fid))
+        if m.caption and not a["caption"]:
+            a["caption"] = m.caption
+        if a["timer"]:
+            a["timer"].cancel()
+        a["timer"] = threading.Timer(1.5, ch_album_done, args=(uid, gid))
+        a["timer"].daemon = True
+        a["timer"].start()
+
+def ch_album_done(uid, gid):
+    with CH_ALB_LOCK:
+        a = CH_ALBUMS.pop((uid, gid), None)
+    st = CH_STATE.get(uid)
+    if not a or not st or st.get("mode") != "await_content":
+        return
+    items = sorted(a["items"])
+    types = {t for _, t, _ in items}
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("❌ বাতিল", callback_data="ch:x"))
+    try:
+        if len(items) > 10 or len(items) < 2:
+            bot.send_message(a["chat"], "⚠️ অ্যালবামে ২–১০টি আইটেম থাকতে হবে। আবার পাঠান।", reply_markup=mk)
+            return
+        if len(types) > 1 and not types <= {"photo", "video"}:
+            bot.send_message(a["chat"], "⚠️ ফাইল বা অডিও অন্য ধরনের সাথে মেশানো যায় না। ছবি+ভিডিও একসাথে চলে, ফাইল শুধু ফাইলের সাথে, অডিও শুধু অডিওর সাথে। আবার পাঠান।", reply_markup=mk)
+            return
+        cap = a["caption"][:1000]
+        d = {"kind": "album", "album": {"items": [{"t": t, "id": f} for _, t, f in items], "caption": cap},
+             "label": f"🖼 অ্যালবাম ({bn(len(items))}টি)" + (": " + cap[:40].replace("\n", " ") if cap else ""), "ptype": "caption",
+             "opts": {"snd": True, "pin": False, "usr": False}, "repeat": ""}
+        CH_STATE[uid] = {"mode": "draft", "draft": d}
+        bot.send_message(a["chat"], ch_draft_text(d), reply_markup=ch_draft_markup(d))
+    except Exception as e:
+        print("album error:", repr(e), flush=True)
+
 def ch_create_item(d, ts, immediate=False):
     src_chat, src_msg, own, warn = d.get("src_chat"), d.get("src_msg"), False, ""
     if d["kind"] == "copy" and STORAGE_CHAT and not immediate:
@@ -1329,7 +1394,7 @@ def ch_create_item(d, ts, immediate=False):
         iid = CH_DATA["next_id"]
         CH_DATA["next_id"] = iid + 1
         it = {"id": iid, "kind": d["kind"], "src_chat": src_chat, "src_msg": src_msg, "own_copy": own, "label": d["label"], "ptype": d.get("ptype", "other"),
-              "poll": d.get("poll"), "ts": int(ts), "base_ts": int(ts), "repeat": "" if immediate else d.get("repeat", ""), "opts": dict(d["opts"]),
+              "poll": d.get("poll"), "album": d.get("album"), "ts": int(ts), "base_ts": int(ts), "repeat": "" if immediate else d.get("repeat", ""), "opts": dict(d["opts"]),
               "status": "pending", "tries": 0, "ai_tries": 0, "last_error": "", "created": int(time.time())}
         CH_DATA["schedules"].append(it)
         ch_save()
@@ -1366,7 +1431,7 @@ def ch_show(c, text, mk=None):
         bot.send_message(c.message.chat.id, text[:4000], reply_markup=mk, disable_web_page_preview=True)
 
 def ch_draft_text(d):
-    kind = "🗳 পোল" if d["kind"] == "poll" else "📝 পোস্ট"
+    kind = {"poll": "🗳 পোল", "album": "🖼 অ্যালবাম"}.get(d["kind"], "📝 পোস্ট")
     return f"{kind}: {d['label']}\n\nনিচের সেটিং ঠিক করে 'এখনই পোস্ট' বা 'শিডিউল' চাপুন।"
 
 def ch_draft_markup(d):
@@ -1419,7 +1484,7 @@ def ch_help_text():
             "• /channel — মূল মেনু\n• /schedule — নতুন শিডিউল পোস্ট\n• /scheduled — সেভ করা তালিকা\n• /cancel — চলমান ধাপ বাতিল\n• /chatid — এই চ্যাটের ID দেখায়\n\n"
             "⏰ সময় লেখার নমুনা (বাংলাদেশ সময়):\n• কাল রাত ৯:৩০\n• আজ বিকাল ৫টা\n• ২৫/১২/২০২৬ ১০:৩০ AM\n• 2026-12-25 21:30\n• ৩০ মিনিট পর\n• ২ ঘণ্টা পরে\n\n"
             "🗳 পোল: প্রথম লাইনে প্রশ্ন, পরের লাইনগুলোতে অপশন (২–১০টি)। একাধিক উত্তর চাইলে শেষে [multi] লিখুন।\n\n"
-            "📷 ছবি/ভিডিও/ফাইল/টেক্সট যেকোনো কিছু পাঠালেই হবে। একসাথে অ্যালবাম নয়, একটা একটা করে পাঠান।")
+            "📷 ছবি/ভিডিও/ফাইল/টেক্সট যেকোনো কিছু পাঠালেই হবে।\n🖼 অ্যালবাম: একসাথে ২–১০টি ছবি/ভিডিও (ছবি ও ভিডিও মেশানো যাবে) বা শুধু ফাইল বা শুধু অডিও একবারে সিলেক্ট করে পাঠান। ক্যাপশন যেকোনো একটাতে দিলেই হবে।")
 
 def ch_ask_time(c_or_m, state, mk_extra=None):
     txt = "⏰ কখন পোস্ট হবে? লিখুন (বাংলাদেশ সময়)।\nযেমন: কাল রাত ৯:৩০ / আজ বিকাল ৫টা / ২৫/১২/২০২৬ ১০:৩০ AM / ৩০ মিনিট পর"
@@ -1487,7 +1552,7 @@ def ch_flow(m):
     try:
         if mode == "await_content":
             if getattr(m, "media_group_id", None):
-                bot.send_message(m.chat.id, "⚠️ অ্যালবাম নয়, একটা একটা করে পাঠান।")
+                ch_album_add(m)
                 return
             d = {"kind": "copy", "src_chat": m.chat.id, "src_msg": m.message_id, "label": ch_label(m), "ptype": ch_ptype(m),
                  "opts": {"snd": True, "pin": False, "usr": False}, "repeat": ""}
@@ -1637,6 +1702,8 @@ def ch_callbacks(c):
             if it:
                 if it["kind"] == "poll":
                     bot.send_message(c.message.chat.id, "🗳 " + it["poll"]["q"] + "\n" + "\n".join("• " + o for o in it["poll"]["opts"]))
+                elif it["kind"] == "album":
+                    bot.send_media_group(c.message.chat.id, _ch_media_group(it["album"]))
                 else:
                     bot.copy_message(c.message.chat.id, it["src_chat"], it["src_msg"])
         elif act == "et":
@@ -1706,6 +1773,11 @@ def ch_callbacks(c):
                 ch_show(c, f"চ্যানেল থেকে মুছে ফেলবেন?\n{post['label']}", mk)
             elif act == "pdy":
                 bot.delete_message(CHANNEL, mid)
+                for x in (post.get("mids") or [])[1:]:
+                    try:
+                        bot.delete_message(CHANNEL, x)
+                    except Exception:
+                        pass
                 with CH_LOCK:
                     CH_DATA["posts"].remove(post)
                     ch_save()
