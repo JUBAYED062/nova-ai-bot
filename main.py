@@ -1,3 +1,4 @@
+# ⚠️ PROTECTED CODE: নিচের বিদ্যমান কোড, ফাংশন ও Backup/Restore সিস্টেম (users.json, restore_users, backup_users, backup_loop) কোনোভাবে পরিবর্তন করা যাবে না। শুধু নতুন ফিচার আলাদা অংশে যোগ হবে।
 import telebot
 import os
 import requests
@@ -848,6 +849,924 @@ def reply_target_button(c):
     ck.row(InlineKeyboardButton("❌ বাতিল", callback_data="rep_cancel"))
     bot.send_message(c.message.chat.id, f"✍️ এখন আপনি যা পাঠাবেন (লেখা / ছবি / ফাইল) শুধু {name} পাবেন। ১০ মিনিটের মধ্যে একটি মেসেজ পাঠান।", reply_markup=ck)
     bot.answer_callback_query(c.id)
+
+# =====================================================================================
+# CHANNEL TOOLS — NEW BLOCK. Added only; no existing line above or below was changed.
+# Optional Render env vars:
+#   CHANNEL_ID       default @novaaiofficial062
+#   STORAGE_CHAT_ID  id of a private group where the bot is admin (keeps channel_data.json backup)
+#   LATE_GRACE_MIN   default 30 (how late a scheduled post may still be sent after a bot downtime)
+# This block has its OWN backup file (channel_data.json), pinned in the STORAGE chat and restored
+# at start. It never touches users.json or the admin-chat backup above.
+# =====================================================================================
+import io as _cio
+from datetime import datetime as _cdt, timedelta as _ctd, timezone as _ctz
+
+def _env_int(name, default=None):
+    try:
+        v = os.environ.get(name)
+        return int(v) if v not in (None, "") else default
+    except Exception:
+        return default
+
+CHANNEL = os.environ.get("CHANNEL_ID") or "@novaaiofficial062"
+STORAGE_CHAT = _env_int("STORAGE_CHAT_ID")
+LATE_GRACE = _env_int("LATE_GRACE_MIN", 30) * 60
+CH_FILE = "channel_data.json"
+BD = _ctz(_ctd(hours=6))                       # Bangladesh time (no DST)
+CH_LOCK = threading.RLock()
+CH_BK_LOCK = threading.Lock()
+CH_DATA = {"v": 1, "next_id": 1, "schedules": [], "posts": []}
+CH_BK = {"dirty": False, "msg_id": None, "last_err": "", "last": 0}
+CH_STATE = {}                                  # admin's current step (in memory only)
+CH_LINK = ("https://t.me/" + CHANNEL.lstrip("@")) if str(CHANNEL).startswith("@") else None
+_B = InlineKeyboardButton
+
+_BN = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
+_BN2EN = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+_MONTHS = ["জানুয়ারি", "ফেব্রুয়ারি", "মার্চ", "এপ্রিল", "মে", "জুন", "জুলাই", "আগস্ট", "সেপ্টেম্বর", "অক্টোবর", "নভেম্বর", "ডিসেম্বর"]
+_DAYS = ["সোমবার", "মঙ্গলবার", "বুধবার", "বৃহস্পতিবার", "শুক্রবার", "শনিবার", "রবিবার"]
+_STATUS = {"pending": "⏳ অপেক্ষায়", "sending": "🔄 পাঠানো হচ্ছে", "failed": "❌ ব্যর্থ", "missed": "⚠️ সময় পেরিয়ে গেছে", "unknown": "❓ নিশ্চিত নয়"}
+
+# ---------------- basic helpers ----------------
+def bn(n):
+    return str(n).translate(_BN)
+
+def ch_now():
+    return _cdt.now(BD)
+
+def short(e, n=300):
+    return str(getattr(e, "description", None) or e)[:n]
+
+def fmt_when(ts):
+    d = _cdt.fromtimestamp(ts, BD)
+    h = d.hour
+    per = "রাত" if (h >= 19 or h < 4) else "ভোর" if h < 6 else "সকাল" if h < 12 else "দুপুর" if h < 15 else "বিকাল" if h < 17 else "সন্ধ্যা"
+    return f"{_DAYS[d.weekday()]}, {bn(d.day)} {_MONTHS[d.month-1]} {bn(d.year)}, {per} {bn('%02d' % (h % 12 or 12))}:{bn('%02d' % d.minute)}"
+
+def fmt_left(ts):
+    s = int(ts - time.time())
+    if s <= 0:
+        return "এখনই"
+    d, r = divmod(s, 86400)
+    h, r = divmod(r, 3600)
+    m = r // 60
+    parts = []
+    if d: parts.append(f"{bn(d)} দিন")
+    if h: parts.append(f"{bn(h)} ঘণ্টা")
+    if m or not parts: parts.append(f"{bn(m)} মিনিট")
+    return " ".join(parts) + " পরে"
+
+def ch_get(iid):
+    for it in CH_DATA["schedules"]:
+        if it["id"] == iid:
+            return it
+    return None
+
+def ch_notify(text, mk=None):
+    try:
+        bot.send_message(ADMIN_TELEGRAM_ID, text[:4000], reply_markup=mk, disable_web_page_preview=True)
+    except Exception as e:
+        print("ch_notify failed:", repr(e), flush=True)
+
+# ---------------- storage + backup ----------------
+def ch_save():
+    with CH_LOCK:
+        try:
+            tmp = CH_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(CH_DATA, f, ensure_ascii=False)
+            os.replace(tmp, CH_FILE)
+        except Exception as e:
+            print("ch_save failed:", repr(e), flush=True)
+        CH_BK["dirty"] = True
+
+def ch_backup_now():
+    if not STORAGE_CHAT:
+        return False
+    with CH_BK_LOCK:
+        try:
+            with CH_LOCK:
+                raw = json.dumps(CH_DATA, ensure_ascii=False).encode("utf-8")
+                CH_BK["dirty"] = False
+            buf = _cio.BytesIO(raw)
+            buf.name = CH_FILE
+            sent = bot.send_document(STORAGE_CHAT, buf, caption="🗂 Channel data backup (auto). Do not delete.", disable_notification=True)
+            try:
+                bot.pin_chat_message(STORAGE_CHAT, sent.message_id, disable_notification=True)
+            except Exception as e:
+                CH_BK["last_err"] = "pin: " + short(e, 150)
+            old = CH_BK.get("msg_id")
+            if old:
+                try:
+                    bot.delete_message(STORAGE_CHAT, old)
+                except Exception:
+                    pass
+            CH_BK["msg_id"] = sent.message_id
+            CH_BK["last"] = time.time()
+            return True
+        except Exception as e:
+            CH_BK["dirty"] = True
+            CH_BK["last_err"] = short(e, 200)
+            print("channel backup failed:", repr(e), flush=True)
+            return False
+
+def ch_restore():
+    global CH_DATA
+    try:
+        with open(CH_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and "schedules" in d:
+            CH_DATA = d
+            CH_DATA.setdefault("posts", [])
+            CH_DATA.setdefault("next_id", 1 + max([i["id"] for i in d["schedules"]] or [0]))
+            return
+    except Exception:
+        pass
+    if not STORAGE_CHAT:
+        return
+    try:
+        pm = bot.get_chat(STORAGE_CHAT).pinned_message
+        if pm and pm.document and pm.document.file_name == CH_FILE:
+            data = bot.download_file(bot.get_file(pm.document.file_id).file_path)
+            d = json.loads(data.decode("utf-8"))
+            if isinstance(d, dict) and "schedules" in d:
+                CH_DATA = d
+                CH_DATA.setdefault("posts", [])
+                CH_DATA.setdefault("next_id", 1 + max([i["id"] for i in d["schedules"]] or [0]))
+                CH_BK["msg_id"] = pm.message_id
+                ch_save()
+                CH_BK["dirty"] = False
+                print("channel data restored from backup", flush=True)
+    except Exception as e:
+        print("channel restore failed:", repr(e), flush=True)
+
+# ---------------- time parsing (Bangladesh time) ----------------
+def parse_when(text):
+    t = (text or "").translate(_BN2EN).lower()
+    now = ch_now()
+    # relative: "30 মিনিট পর", "in 2 hours"
+    if re.search(r"(পর|পরে|later|after|from now|\bin\b)", t):
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(মিনিট|min|ঘণ্টা|ঘন্টা|hour|hr)", t)
+        if m:
+            n = float(m.group(1))
+            mins = n * 60 if m.group(2)[0] in "ঘh" else n
+            return (now + _ctd(minutes=mins)).replace(second=0, microsecond=0)
+    # mark period words first (so "সকাল"/"বিকাল" are not mistaken for "কাল")
+    for w, tok in (("সকাল", " xam "), ("ভোর", " xam "), ("বিকাল", " xpm "), ("বিকেল", " xpm "), ("সন্ধ্যা", " xpm "), ("সন্ধা", " xpm "), ("দুপুর", " xnoon "), ("রাত", " xnight ")):
+        t = t.replace(w, tok)
+    t = re.sub(r"(?<![a-z])p\.?m(?![a-z])", " xpm ", t)
+    t = re.sub(r"(?<![a-z])a\.?m(?![a-z])", " xam ", t)
+    date = None
+    year_given = True
+    m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", t)
+    if m:
+        date = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        t = t.replace(m.group(0), " ")
+    else:
+        m = re.search(r"(\d{1,2})\s*[/\-.]\s*(\d{1,2})\s*[/\-.]\s*(\d{4})", t)
+        if m:
+            date = (int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            t = t.replace(m.group(0), " ")
+        else:
+            names = [(n.lower()[:3], i + 1) for i, n in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])]
+            m = re.search(r"(\d{1,2})\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*", t)
+            if m:
+                date = (now.year, [n for n in names if n[0] == m.group(2)][0][1], int(m.group(1)))
+                year_given = False
+                t = t.replace(m.group(0), " ")
+            else:
+                for i, name in enumerate(_MONTHS):
+                    m = re.search(r"(\d{1,2})\s*" + name, t)
+                    if m:
+                        date = (now.year, i + 1, int(m.group(1)))
+                        year_given = False
+                        t = t.replace(m.group(0), " ")
+                        break
+    off, explicit_day = 0, False
+    if date is None:
+        if re.search(r"পরশু|day after tomorrow", t):
+            off, explicit_day = 2, True
+        elif re.search(r"কাল|tomorrow", t):
+            off, explicit_day = 1, True
+        elif re.search(r"আজ|today", t):
+            explicit_day = True
+    h = mi = None
+    mt = re.search(r"(\d{1,2})\s*[:.]\s*(\d{2})", t)
+    if mt:
+        h, mi = int(mt.group(1)), int(mt.group(2))
+    else:
+        mt = re.search(r"(\d{1,2})\s*(?:টা|টায়|বাজে|xam|xpm|xnoon|xnight)", t) or re.search(r"(?:xam|xpm|xnoon|xnight)\s*(\d{1,2})", t)
+        if mt:
+            h, mi = int(mt.group(1)), (30 if "সাড়ে" in t else 0)
+    if h is None:
+        return None
+    if h >= 13 or h == 0:
+        pass
+    elif "xnoon" in t:
+        h = h + 12 if h <= 5 else h
+    elif "xnight" in t:
+        h = 0 if h == 12 else (h + 12 if h >= 6 else h)
+    elif "xpm" in t:
+        h = h + 12 if h < 12 else h
+    elif "xam" in t:
+        h = 0 if h == 12 else h
+    if h > 23 or mi > 59:
+        return None
+    try:
+        if date:
+            dt = _cdt(date[0], date[1], date[2], h, mi, tzinfo=BD)
+            if dt <= now and not year_given:
+                dt = dt.replace(year=dt.year + 1)
+        else:
+            dt = (now + _ctd(days=off)).replace(hour=h, minute=mi, second=0, microsecond=0)
+            if off == 0 and not explicit_day and dt <= now + _ctd(seconds=30):
+                dt += _ctd(days=1)
+    except Exception:
+        return None
+    return dt if dt > now else None
+
+def ch_ai_json(system, user, max_tokens=800):
+    if not GROQ_KEY:
+        return None
+    try:
+        r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                          headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
+                          json={"model": "openai/gpt-oss-120b", "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], "temperature": 0.1, "max_tokens": max_tokens},
+                          timeout=25)
+        txt = r.json()["choices"][0]["message"]["content"] or ""
+        m = re.search(r"\{.*\}", txt, re.S)
+        return json.loads(m.group(0)) if m else None
+    except Exception:
+        return None
+
+def ch_parse_time_any(text):
+    dt = parse_when(text)
+    if dt:
+        return dt
+    now = ch_now()
+    j = ch_ai_json(f"Current time in Bangladesh (UTC+6) is {now.strftime('%Y-%m-%d %H:%M')}. Convert the user's date/time (Bangla or English) to JSON only: {{\"datetime\": \"YYYY-MM-DD HH:MM\"}} in Bangladesh time, or {{\"datetime\": null}} if unclear.", text or "")
+    try:
+        if j and j.get("datetime"):
+            dt = _cdt.strptime(j["datetime"], "%Y-%m-%d %H:%M").replace(tzinfo=BD)
+            return dt if dt > now else None
+    except Exception:
+        pass
+    return None
+
+# ---------------- sending + failure handling ----------------
+def _ch_do_send(it):
+    quiet = not it["opts"].get("snd", True)
+    if it["kind"] == "poll":
+        p = it["poll"]
+        return bot.send_poll(CHANNEL, p["q"], p["opts"], is_anonymous=True, allows_multiple_answers=bool(p.get("multi")), disable_notification=quiet).message_id
+    return bot.copy_message(CHANNEL, it["src_chat"], it["src_msg"], disable_notification=quiet).message_id
+
+def _ch_broadcast(it):
+    users = load_users()
+    ok = fail = 0
+    for u in list(users.values()):
+        try:
+            if it["kind"] == "poll":
+                bot.send_message(u.get("id"), "🗳 " + it["poll"]["q"] + "\n" + "\n".join("• " + o for o in it["poll"]["opts"]))
+            else:
+                bot.copy_message(u.get("id"), it["src_chat"], it["src_msg"])
+            ok += 1
+        except Exception:
+            fail += 1
+        time.sleep(0.07)
+    ch_notify(f"👥 Bot-এর ইউজারদের পাঠানো শেষ: ✅ {bn(ok)} জন, ❌ {bn(fail)} জন")
+
+def ch_try_send(iid):
+    with CH_LOCK:
+        it = ch_get(iid)
+        if not it or it["status"] not in ("pending", "failed", "missed", "unknown"):
+            return
+        it["status"] = "sending"
+        it["tries"] = it.get("tries", 0) + 1
+        ch_save()
+    ch_backup_now()                      # state is saved BEFORE sending, so a crash can never cause a double post
+    try:
+        mid = _ch_do_send(it)
+    except Exception as e:
+        ch_handle_fail(iid, e)
+        return
+    ch_after_success(iid, mid)
+
+def ch_after_success(iid, mid):
+    notes = []
+    with CH_LOCK:
+        it = dict(ch_get(iid) or {})
+    if not it:
+        return
+    post = {"mid": mid, "label": it["label"], "ts": int(time.time()), "ptype": it.get("ptype", "other"), "pinned": False}
+    if it["opts"].get("pin"):
+        try:
+            bot.pin_chat_message(CHANNEL, mid, disable_notification=True)
+            post["pinned"] = True
+        except Exception as e:
+            notes.append("📌 পিন করা যায়নি: " + short(e, 120))
+    with CH_LOCK:
+        cur = ch_get(iid)
+        CH_DATA["posts"].insert(0, post)
+        del CH_DATA["posts"][30:]
+        if cur and it.get("repeat"):
+            step = 86400 if it["repeat"] == "daily" else 604800
+            nxt = cur.get("base_ts", cur["ts"])
+            while nxt <= time.time() + 60:
+                nxt += step
+            cur.update({"ts": nxt, "base_ts": nxt, "status": "pending", "tries": 0, "ai_tries": 0, "last_error": ""})
+        elif cur:
+            CH_DATA["schedules"].remove(cur)
+        ch_save()
+    ch_backup_now()
+    link = f"\n🔗 {CH_LINK}/{mid}" if CH_LINK else ""
+    ch_notify(f"✅ চ্যানেলে পোস্ট হয়েছে: {it['label']}{link}" + ("\n" + "\n".join(notes) if notes else "") + (f"\n🔁 পরের বার: {fmt_when(ch_get(iid)['ts'])}" if it.get("repeat") and ch_get(iid) else ""))
+    if it["opts"].get("usr"):
+        _ch_broadcast(it)
+    if not it.get("repeat") and it.get("own_copy") and STORAGE_CHAT:
+        try:
+            bot.delete_message(STORAGE_CHAT, it["src_msg"])
+        except Exception:
+            pass
+
+def _ch_fail_markup(iid):
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("🔁 আবার চেষ্টা করো", callback_data=f"ch:sny:{iid}"), _B("⏰ নতুন সময়", callback_data=f"ch:et:{iid}"))
+    mk.row(_B("🗑 ডিলিট", callback_data=f"ch:dly:{iid}"))
+    return mk
+
+def ch_handle_fail(iid, e):
+    code = getattr(e, "error_code", None)
+    desc = short(e, 400)
+    low = desc.lower()
+    status, retry_in, explain = "failed", None, ""
+    with CH_LOCK:
+        it = ch_get(iid)
+        if not it:
+            return
+        tries, ai_tries = it.get("tries", 1), it.get("ai_tries", 0)
+    pre_send = isinstance(e, requests.exceptions.ConnectTimeout) or any(k in low for k in ("failed to establish a new connection", "name or service not known", "temporary failure in name resolution"))
+    if code == 429:
+        ra = 5
+        try:
+            ra = int(e.result_json["parameters"]["retry_after"])
+        except Exception:
+            pass
+        if tries < 4:
+            retry_in = min(ra, 300) + 2
+            explain = f"Telegram এখন ধীর হতে বলেছে, {bn(retry_in)} সেকেন্ড পরে নিজেই আবার চেষ্টা হবে।"
+    elif pre_send:
+        if tries < 4:
+            retry_in, explain = 60, "ইন্টারনেট/কানেকশন সমস্যায় পাঠানোই শুরু হয়নি, ১ মিনিট পরে নিজেই আবার চেষ্টা হবে।"
+    elif code is None or code >= 500:
+        status = "unknown"       # may or may not have been delivered: never auto-resend
+        explain = "নেটওয়ার্ক/সার্ভার টাইমআউট হয়েছে, পোস্টটা চ্যানেলে গিয়ে থাকতেও পারে। তাই নিজে আবার পাঠাইনি। আগে চ্যানেল দেখে নিন।"
+    else:
+        known = None
+        if any(k in low for k in ("not enough rights", "chat_write_forbidden", "have no rights", "need administrator rights", "bot is not a member", "chat not found", "forbidden")):
+            known = "Bot চ্যানেলে Admin নয় বা 'Post messages' অনুমতি নেই। চ্যানেল → Administrators → Bot → Post Messages চালু করুন।"
+        elif "message to copy not found" in low or "message can't be copied" in low:
+            known = "যে মেসেজটা পাঠানোর কথা সেটা মুছে গেছে বা কপি করা যাচ্ছে না। নতুন করে পোস্ট সেভ করুন।"
+        if known:
+            explain = known
+        else:
+            j = ch_ai_json("You diagnose errors of a Telegram bot posting to a channel. Reply ONLY JSON: {\"transient\": true|false, \"reason_bn\": \"1-2 short Bangla sentences for the admin with the exact fix\"}. transient=true only if simply trying again later is likely to work.", f"Telegram error {code}: {desc}\nPost kind: {it['kind']}")
+            explain = (j or {}).get("reason_bn") or "কারণ বোঝা যায়নি।"
+            if j and j.get("transient") and ai_tries < 1 and tries < 4:
+                retry_in = 90
+                explain += " (আরেকবার নিজে চেষ্টা করব)"
+    with CH_LOCK:
+        it = ch_get(iid)
+        if not it:
+            return
+        it["last_error"] = f"{code or ''} {desc}"[:300]
+        if retry_in:
+            it["status"], it["ts"] = "pending", int(time.time()) + retry_in
+            if not (code == 429 or pre_send):
+                it["ai_tries"] = ai_tries + 1
+        else:
+            it["status"] = status
+        ch_save()
+    ch_backup_now()
+    if retry_in:
+        ch_notify(f"⚠️ পোস্ট #{bn(iid)} পাঠানো যায়নি।\n{explain}")
+    else:
+        ch_notify(f"❌ পোস্ট #{bn(iid)} ({it['label']}) পাঠানো হয়নি।\n\nকারণ: {explain}\n\n🧾 {desc[:200]}", _ch_fail_markup(iid))
+
+def ch_scheduler_loop():
+    while True:
+        try:
+            now = time.time()
+            due, missed = [], []
+            with CH_LOCK:
+                for it in CH_DATA["schedules"]:
+                    if it["status"] == "pending" and it["ts"] <= now:
+                        if now - it["ts"] > LATE_GRACE:
+                            if it.get("repeat"):
+                                step = 86400 if it["repeat"] == "daily" else 604800
+                                nxt = it.get("base_ts", it["ts"])
+                                while nxt <= now:
+                                    nxt += step
+                                it["ts"] = it["base_ts"] = nxt
+                            else:
+                                it["status"] = "missed"
+                            missed.append((it["id"], it["label"], it["status"]))
+                        else:
+                            due.append(it["id"])
+                if missed:
+                    ch_save()
+            for iid, label, st in missed:
+                if st == "missed":
+                    ch_notify(f"⚠️ পোস্ট #{bn(iid)} ({label}) সময়মতো যায়নি (Bot বন্ধ ছিল)। নিজে থেকে পাঠাইনি।", _ch_fail_markup(iid))
+                else:
+                    ch_notify(f"⚠️ পুনরাবৃত্ত পোস্ট #{bn(iid)} ({label}) এবারের সময়ে যায়নি, পরের সময়ের জন্য ঠিক করা আছে।")
+            for iid in due:
+                threading.Thread(target=ch_try_send, args=(iid,), daemon=True).start()
+            if CH_BK["dirty"] and STORAGE_CHAT and time.time() - CH_BK["last"] > 60:
+                ch_backup_now()
+        except Exception as e:
+            print("scheduler error:", repr(e), flush=True)
+        time.sleep(15)
+
+def ch_init():
+    try:
+        ch_restore()
+    except Exception as e:
+        print("ch_init restore error:", repr(e), flush=True)
+    stuck = []
+    with CH_LOCK:
+        for it in CH_DATA["schedules"]:
+            if it["status"] == "sending":
+                it["status"] = "unknown"
+                stuck.append(it)
+        if stuck:
+            ch_save()
+    threading.Thread(target=ch_scheduler_loop, daemon=True).start()
+    for it in stuck:
+        ch_notify(f"❓ পোস্ট #{bn(it['id'])} ({it['label']}) পাঠানোর সময় Bot বন্ধ হয়েছিল। চ্যানেল দেখে নিন, গিয়ে থাকলে ডিলিট করুন।", _ch_fail_markup(it["id"]))
+
+# ---------------- item creation ----------------
+def ch_label(m):
+    ct = m.content_type
+    cap = (m.text or m.caption or "").strip().replace("\n", " ")
+    icon = {"text": "📝", "photo": "🖼", "video": "🎬", "document": "📎", "audio": "🎵", "voice": "🎤", "animation": "🎞", "sticker": "😀", "video_note": "⭕", "poll": "🗳", "location": "📍", "contact": "👤"}.get(ct, "📦")
+    return f"{icon} {cap[:50]}" if cap else f"{icon} {ct}"
+
+def ch_ptype(m):
+    ct = m.content_type
+    return "text" if ct == "text" else ("caption" if ct in ("photo", "video", "document", "audio", "voice", "animation") else "other")
+
+def ch_create_item(d, ts, immediate=False):
+    src_chat, src_msg, own, warn = d.get("src_chat"), d.get("src_msg"), False, ""
+    if d["kind"] == "copy" and STORAGE_CHAT and not immediate:
+        try:
+            src_msg = bot.copy_message(STORAGE_CHAT, src_chat, src_msg).message_id
+            src_chat, own = STORAGE_CHAT, True
+        except Exception as e:
+            warn = "⚠️ Storage-এ কপি হয়নি (" + short(e, 100) + "). আপনার চ্যাটের মূল মেসেজটি ডিলিট করবেন না।"
+    with CH_LOCK:
+        iid = CH_DATA["next_id"]
+        CH_DATA["next_id"] = iid + 1
+        it = {"id": iid, "kind": d["kind"], "src_chat": src_chat, "src_msg": src_msg, "own_copy": own, "label": d["label"], "ptype": d.get("ptype", "other"),
+              "poll": d.get("poll"), "ts": int(ts), "base_ts": int(ts), "repeat": "" if immediate else d.get("repeat", ""), "opts": dict(d["opts"]),
+              "status": "pending", "tries": 0, "ai_tries": 0, "last_error": "", "created": int(time.time())}
+        CH_DATA["schedules"].append(it)
+        ch_save()
+    ch_backup_now()
+    return it, warn
+
+# ---------------- UI ----------------
+def ch_menu_text():
+    n = sum(1 for i in CH_DATA["schedules"])
+    t = f"📣 চ্যানেল কন্ট্রোল\n{CHANNEL}\n\n⏳ সেভ করা পোস্ট: {bn(n)}টি\n🕒 এখন: {fmt_when(time.time())}"
+    if not STORAGE_CHAT:
+        t += "\n\n⚠️ STORAGE_CHAT_ID সেট নেই, তাই শিডিউলের Backup চালু নেই (নতুন Deploy হলে শিডিউল হারাবে)।"
+    return t
+
+def ch_menu_markup():
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("📝 নতুন পোস্ট", callback_data="ch:new"), _B("🗳 পোল", callback_data="ch:poll"))
+    mk.row(_B("📋 শিডিউল তালিকা", callback_data="ch:list"), _B("🗂 সাম্প্রতিক পোস্ট", callback_data="ch:posts"))
+    mk.row(_B("📊 চ্যানেল তথ্য", callback_data="ch:info"), _B("🔍 পারমিশন চেক", callback_data="ch:perm"))
+    mk.row(_B("💾 Backup এখনই", callback_data="ch:bk"), _B("ℹ️ সাহায্য", callback_data="ch:help"))
+    return mk
+
+def ch_back():
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("⬅️ মেনু", callback_data="ch:menu"))
+    return mk
+
+def ch_show(c, text, mk=None):
+    try:
+        bot.edit_message_text(text[:4000], c.message.chat.id, c.message.message_id, reply_markup=mk, disable_web_page_preview=True)
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            return
+        bot.send_message(c.message.chat.id, text[:4000], reply_markup=mk, disable_web_page_preview=True)
+
+def ch_draft_text(d):
+    kind = "🗳 পোল" if d["kind"] == "poll" else "📝 পোস্ট"
+    return f"{kind}: {d['label']}\n\nনিচের সেটিং ঠিক করে 'এখনই পোস্ট' বা 'শিডিউল' চাপুন।"
+
+def ch_draft_markup(d):
+    o = d["opts"]
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("🔔 সাউন্ড: " + ("ON" if o["snd"] else "OFF"), callback_data="ch:o:snd"), _B("📌 পিন: " + ("ON" if o["pin"] else "OFF"), callback_data="ch:o:pin"))
+    mk.row(_B("👥 ইউজারদেরও: " + ("ON" if o["usr"] else "OFF"), callback_data="ch:o:usr"), _B("🔁 " + {"": "পুনরাবৃত্তি নেই", "daily": "প্রতিদিন", "weekly": "প্রতি সপ্তাহ"}[d["repeat"]], callback_data="ch:o:rep"))
+    mk.row(_B("📤 এখনই পোস্ট", callback_data="ch:go:now"), _B("⏰ শিডিউল", callback_data="ch:go:sch"))
+    mk.row(_B("❌ বাতিল", callback_data="ch:x"))
+    return mk
+
+def ch_list_view():
+    items = sorted(CH_DATA["schedules"], key=lambda i: i["ts"])
+    if not items:
+        return "📋 কোনো শিডিউল পোস্ট সেভ নেই।", ch_back()
+    t = "📋 সেভ করা পোস্ট:\n"
+    mk = InlineKeyboardMarkup()
+    for it in items[:20]:
+        rep = " 🔁" if it.get("repeat") else ""
+        t += f"\n#{bn(it['id'])} {_STATUS.get(it['status'], it['status'])}{rep}\n   {fmt_when(it['ts'])}\n   {it['label']}\n"
+        mk.row(_B(f"🔎 #{it['id']} {it['label'][:28]}", callback_data=f"ch:i:{it['id']}"))
+    mk.row(_B("⬅️ মেনু", callback_data="ch:menu"))
+    return t, mk
+
+def ch_item_view(it):
+    t = (f"🔎 পোস্ট #{bn(it['id'])}\n{it['label']}\n\n⏰ {fmt_when(it['ts'])} ({fmt_left(it['ts'])})\n"
+         f"📌 অবস্থা: {_STATUS.get(it['status'], it['status'])}\n"
+         f"🔁 পুনরাবৃত্তি: {({'': 'নেই', 'daily': 'প্রতিদিন', 'weekly': 'প্রতি সপ্তাহ'})[it.get('repeat', '')]}\n"
+         f"🔔 সাউন্ড: {'ON' if it['opts'].get('snd') else 'OFF'} | 📌 পিন: {'ON' if it['opts'].get('pin') else 'OFF'} | 👥 ইউজার: {'ON' if it['opts'].get('usr') else 'OFF'}")
+    if it.get("last_error"):
+        t += f"\n\n🧾 শেষ ত্রুটি: {it['last_error'][:200]}"
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("👁 প্রিভিউ", callback_data=f"ch:pv:{it['id']}"), _B("⏰ সময় বদলাও", callback_data=f"ch:et:{it['id']}"))
+    mk.row(_B("📤 এখনই পাঠাও", callback_data=f"ch:sn:{it['id']}"), _B("🗑 ডিলিট", callback_data=f"ch:dl:{it['id']}"))
+    mk.row(_B("⬅️ তালিকা", callback_data="ch:list"))
+    return t, mk
+
+def ch_posts_view():
+    posts = CH_DATA["posts"][:10]
+    if not posts:
+        return "🗂 Bot দিয়ে এখনো কোনো পোস্ট করা হয়নি।", ch_back()
+    mk = InlineKeyboardMarkup()
+    for p in posts:
+        mk.row(_B(f"{'📌 ' if p.get('pinned') else ''}{p['label'][:34]}", callback_data=f"ch:p:{p['mid']}"))
+    mk.row(_B("⬅️ মেনু", callback_data="ch:menu"))
+    return "🗂 Bot-এর করা সাম্প্রতিক পোস্ট (একটা বেছে নিন):", mk
+
+def ch_help_text():
+    return ("ℹ️ ব্যবহার:\n"
+            "• /channel — মূল মেনু\n• /schedule — নতুন শিডিউল পোস্ট\n• /scheduled — সেভ করা তালিকা\n• /cancel — চলমান ধাপ বাতিল\n• /chatid — এই চ্যাটের ID দেখায়\n\n"
+            "⏰ সময় লেখার নমুনা (বাংলাদেশ সময়):\n• কাল রাত ৯:৩০\n• আজ বিকাল ৫টা\n• ২৫/১২/২০২৬ ১০:৩০ AM\n• 2026-12-25 21:30\n• ৩০ মিনিট পর\n• ২ ঘণ্টা পরে\n\n"
+            "🗳 পোল: প্রথম লাইনে প্রশ্ন, পরের লাইনগুলোতে অপশন (২–১০টি)। একাধিক উত্তর চাইলে শেষে [multi] লিখুন।\n\n"
+            "📷 ছবি/ভিডিও/ফাইল/টেক্সট যেকোনো কিছু পাঠালেই হবে। একসাথে অ্যালবাম নয়, একটা একটা করে পাঠান।")
+
+def ch_ask_time(c_or_m, state, mk_extra=None):
+    txt = "⏰ কখন পোস্ট হবে? লিখুন (বাংলাদেশ সময়)।\nযেমন: কাল রাত ৯:৩০ / আজ বিকাল ৫টা / ২৫/১২/২০২৬ ১০:৩০ AM / ৩০ মিনিট পর"
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("❌ বাতিল", callback_data="ch:x"))
+    return txt, mk
+
+def ch_confirm_time_view(ts, edit=False):
+    t = f"⏰ সময়: {fmt_when(ts)}\n({fmt_left(ts)})\n\nঠিক আছে?"
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("✅ হ্যাঁ", callback_data="ch:etok" if edit else "ch:tok"), _B("✏️ অন্য সময়", callback_data="ch:tre"))
+    mk.row(_B("❌ বাতিল", callback_data="ch:x"))
+    return t, mk
+
+# ---------------- handlers (registered before the catch-all handlers below) ----------------
+def _ch_admin_private(m):
+    return m.chat.type == "private" and is_admin(m.from_user.id)
+
+@bot.message_handler(commands=["channel"])
+def ch_cmd_channel(m):
+    if not _ch_admin_private(m):
+        return
+    CH_STATE.pop(m.from_user.id, None)
+    bot.send_message(m.chat.id, ch_menu_text(), reply_markup=ch_menu_markup())
+
+@bot.message_handler(commands=["schedule"])
+def ch_cmd_schedule(m):
+    if not _ch_admin_private(m):
+        return
+    ADMIN_TARGET["uid"] = None
+    CH_STATE[m.from_user.id] = {"mode": "await_content"}
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("❌ বাতিল", callback_data="ch:x"))
+    bot.send_message(m.chat.id, "📝 যে পোস্টটা চ্যানেলে দিতে চান সেটা এখানে পাঠান (লেখা / ছবি / ভিডিও / ফাইল যেকোনো কিছু)।", reply_markup=mk)
+
+@bot.message_handler(commands=["scheduled"])
+def ch_cmd_scheduled(m):
+    if not _ch_admin_private(m):
+        return
+    t, mk = ch_list_view()
+    bot.send_message(m.chat.id, t[:4000], reply_markup=mk)
+
+@bot.message_handler(commands=["cancel"])
+def ch_cmd_cancel(m):
+    if not is_admin(m.from_user.id):
+        return
+    CH_STATE.pop(m.from_user.id, None)
+    bot.send_message(m.chat.id, "বাতিল করা হয়েছে।")
+
+@bot.message_handler(commands=["chatid"])
+def ch_cmd_chatid(m):
+    if not is_admin(m.from_user.id):
+        return
+    bot.send_message(m.chat.id, f"🆔 এই চ্যাটের ID: {m.chat.id}")
+
+_CH_TYPES = ["text", "photo", "video", "document", "audio", "voice", "animation", "sticker", "video_note", "poll", "location", "contact"]
+
+@bot.message_handler(func=lambda m: m.chat.type == "private" and is_admin(m.from_user.id) and m.from_user.id in CH_STATE, content_types=_CH_TYPES)
+def ch_flow(m):
+    uid = m.from_user.id
+    st = CH_STATE.get(uid) or {}
+    mode = st.get("mode")
+    mk_cancel = InlineKeyboardMarkup()
+    mk_cancel.row(_B("❌ বাতিল", callback_data="ch:x"))
+    try:
+        if mode == "await_content":
+            if getattr(m, "media_group_id", None):
+                bot.send_message(m.chat.id, "⚠️ অ্যালবাম নয়, একটা একটা করে পাঠান।")
+                return
+            d = {"kind": "copy", "src_chat": m.chat.id, "src_msg": m.message_id, "label": ch_label(m), "ptype": ch_ptype(m),
+                 "opts": {"snd": True, "pin": False, "usr": False}, "repeat": ""}
+            CH_STATE[uid] = {"mode": "draft", "draft": d}
+            bot.send_message(m.chat.id, ch_draft_text(d), reply_markup=ch_draft_markup(d))
+        elif mode == "await_poll":
+            lines = [l.strip() for l in (m.text or "").split("\n") if l.strip()]
+            multi = False
+            if lines and lines[-1].lower() == "[multi]":
+                multi, lines = True, lines[:-1]
+            if len(lines) < 3 or len(lines) > 11 or len(lines[0]) > 300 or any(len(o) > 100 for o in lines[1:]):
+                bot.send_message(m.chat.id, "⚠️ প্রথম লাইনে প্রশ্ন, তারপর ২–১০টি অপশন (প্রতিটা আলাদা লাইনে) লিখুন।", reply_markup=mk_cancel)
+                return
+            d = {"kind": "poll", "poll": {"q": lines[0], "opts": lines[1:], "multi": multi}, "label": "🗳 " + lines[0][:50], "ptype": "other",
+                 "opts": {"snd": True, "pin": False, "usr": False}, "repeat": ""}
+            CH_STATE[uid] = {"mode": "draft", "draft": d}
+            bot.send_message(m.chat.id, ch_draft_text(d), reply_markup=ch_draft_markup(d))
+        elif mode in ("await_time", "await_etime"):
+            dt = ch_parse_time_any(m.text or "")
+            if not dt:
+                bot.send_message(m.chat.id, "⚠️ সময়টা বুঝতে পারিনি বা অতীতের সময়। আবার লিখুন (যেমন: কাল রাত ৯:৩০)।", reply_markup=mk_cancel)
+                return
+            st["ts"] = int(dt.timestamp())
+            st["mode"] = "confirm_time" if mode == "await_time" else "confirm_etime"
+            t, mk = ch_confirm_time_view(st["ts"], edit=(mode == "await_etime"))
+            bot.send_message(m.chat.id, t, reply_markup=mk)
+        elif mode == "await_edit_text":
+            new = m.text or m.caption or ""
+            if not new.strip():
+                bot.send_message(m.chat.id, "⚠️ নতুন লেখা পাঠান।", reply_markup=mk_cancel)
+                return
+            p = st["post"]
+            if p.get("ptype") == "text":
+                bot.edit_message_text(new, CHANNEL, p["mid"])
+            else:
+                bot.edit_message_caption(caption=new, chat_id=CHANNEL, message_id=p["mid"])
+            CH_STATE.pop(uid, None)
+            bot.send_message(m.chat.id, "✅ চ্যানেলের পোস্ট এডিট হয়েছে।", reply_markup=ch_back())
+        else:
+            CH_STATE.pop(uid, None)
+    except Exception as e:
+        bot.send_message(m.chat.id, "❌ হয়নি: " + short(e, 250), reply_markup=ch_back())
+
+def _ch_answer(c, text=None):
+    try:
+        bot.answer_callback_query(c.id, text)
+    except Exception:
+        pass
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("ch:"))
+def ch_callbacks(c):
+    if not is_admin(c.from_user.id):
+        _ch_answer(c)
+        return
+    uid = c.from_user.id
+    p = c.data.split(":")
+    act = p[1]
+    arg = p[2] if len(p) > 2 else None
+    st = CH_STATE.get(uid) or {}
+    d = st.get("draft")
+    try:
+        if act == "menu":
+            CH_STATE.pop(uid, None)
+            ch_show(c, ch_menu_text(), ch_menu_markup())
+        elif act == "x":
+            CH_STATE.pop(uid, None)
+            ch_show(c, "বাতিল করা হয়েছে।", ch_back())
+        elif act == "new":
+            ADMIN_TARGET["uid"] = None
+            CH_STATE[uid] = {"mode": "await_content"}
+            mk = InlineKeyboardMarkup()
+            mk.row(_B("❌ বাতিল", callback_data="ch:x"))
+            ch_show(c, "📝 যে পোস্টটা চ্যানেলে দিতে চান সেটা এখানে পাঠান (লেখা / ছবি / ভিডিও / ফাইল যেকোনো কিছু)।", mk)
+        elif act == "poll":
+            ADMIN_TARGET["uid"] = None
+            CH_STATE[uid] = {"mode": "await_poll"}
+            mk = InlineKeyboardMarkup()
+            mk.row(_B("❌ বাতিল", callback_data="ch:x"))
+            ch_show(c, "🗳 পোল পাঠান:\nপ্রথম লাইনে প্রশ্ন, পরের লাইনগুলোতে অপশন (২–১০টি)।\nএকাধিক উত্তর চাইলে শেষ লাইনে [multi] লিখুন।", mk)
+        elif act == "o":
+            if not d:
+                _ch_answer(c, "সেশন শেষ, /channel দিন")
+                return
+            if arg == "rep":
+                d["repeat"] = {"": "daily", "daily": "weekly", "weekly": ""}[d["repeat"]]
+            else:
+                d["opts"][arg] = not d["opts"][arg]
+            ch_show(c, ch_draft_text(d), ch_draft_markup(d))
+        elif act == "go":
+            if not d:
+                _ch_answer(c, "সেশন শেষ, /channel দিন")
+                return
+            if arg == "now":
+                mk = InlineKeyboardMarkup()
+                mk.row(_B("✅ হ্যাঁ, এখনই পোস্ট করো", callback_data="ch:go:now2"), _B("⬅️ ফিরে যাও", callback_data="ch:back"))
+                ch_show(c, f"চ্যানেলে এখনই পোস্ট হবে:\n{d['label']}\n\nনিশ্চিত?", mk)
+            elif arg == "now2":
+                it, _w = ch_create_item(d, time.time(), immediate=True)
+                CH_STATE.pop(uid, None)
+                ch_show(c, "📤 পাঠানো হচ্ছে… ফলাফল আলাদা মেসেজে জানাব।", ch_back())
+                threading.Thread(target=ch_try_send, args=(it["id"],), daemon=True).start()
+            elif arg == "sch":
+                st["mode"] = "await_time"
+                txt, mk = ch_ask_time(c, st)
+                ch_show(c, txt, mk)
+        elif act == "back":
+            if d:
+                ch_show(c, ch_draft_text(d), ch_draft_markup(d))
+        elif act == "tre":
+            st["mode"] = "await_time" if st.get("draft") else "await_etime"
+            txt, mk = ch_ask_time(c, st)
+            ch_show(c, txt, mk)
+        elif act == "tok":
+            if not d or not st.get("ts"):
+                _ch_answer(c, "সেশন শেষ, /channel দিন")
+                return
+            if st["ts"] <= time.time():
+                ch_show(c, "⚠️ সময় পেরিয়ে গেছে, আবার সময় দিন।", ch_back())
+                st["mode"] = "await_time"
+                return
+            it, warn = ch_create_item(d, st["ts"])
+            CH_STATE.pop(uid, None)
+            ch_show(c, f"✅ সেভ হয়েছে (#{bn(it['id'])})\n{it['label']}\n⏰ {fmt_when(it['ts'])}\n({fmt_left(it['ts'])})" + ("\n\n" + warn if warn else ""), ch_back())
+        elif act == "etok":
+            it = ch_get(st.get("iid")) if st.get("iid") else None
+            if not it or not st.get("ts"):
+                _ch_answer(c, "সেশন শেষ, /channel দিন")
+                return
+            with CH_LOCK:
+                it.update({"ts": st["ts"], "base_ts": st["ts"], "status": "pending", "tries": 0, "ai_tries": 0, "last_error": ""})
+                ch_save()
+            ch_backup_now()
+            CH_STATE.pop(uid, None)
+            ch_show(c, f"✅ সময় বদলানো হয়েছে (#{bn(it['id'])})\n⏰ {fmt_when(it['ts'])}", ch_back())
+        elif act == "list":
+            t, mk = ch_list_view()
+            ch_show(c, t, mk)
+        elif act == "i":
+            it = ch_get(int(arg))
+            if not it:
+                ch_show(c, "পোস্টটা আর নেই।", ch_back())
+            else:
+                t, mk = ch_item_view(it)
+                ch_show(c, t, mk)
+        elif act == "pv":
+            it = ch_get(int(arg))
+            if it:
+                if it["kind"] == "poll":
+                    bot.send_message(c.message.chat.id, "🗳 " + it["poll"]["q"] + "\n" + "\n".join("• " + o for o in it["poll"]["opts"]))
+                else:
+                    bot.copy_message(c.message.chat.id, it["src_chat"], it["src_msg"])
+        elif act == "et":
+            it = ch_get(int(arg))
+            if not it:
+                ch_show(c, "পোস্টটা আর নেই।", ch_back())
+            else:
+                CH_STATE[uid] = {"mode": "await_etime", "iid": it["id"]}
+                txt, mk = ch_ask_time(c, CH_STATE[uid])
+                ch_show(c, f"#{bn(it['id'])} {it['label']}\n\n" + txt, mk)
+        elif act in ("sn", "sny"):
+            it = ch_get(int(arg))
+            if not it:
+                ch_show(c, "পোস্টটা আর নেই।", ch_back())
+            elif act == "sn":
+                mk = InlineKeyboardMarkup()
+                mk.row(_B("✅ হ্যাঁ, এখনই পাঠাও", callback_data=f"ch:sny:{it['id']}"), _B("⬅️ ফিরে যাও", callback_data=f"ch:i:{it['id']}"))
+                ch_show(c, f"চ্যানেলে এখনই পোস্ট হবে:\n{it['label']}\n\nনিশ্চিত?", mk)
+            else:
+                with CH_LOCK:
+                    if it["status"] in ("failed", "missed", "unknown"):
+                        it["status"] = "pending"
+                    it["tries"] = 0
+                    ch_save()
+                ch_show(c, "📤 পাঠানো হচ্ছে… ফলাফল আলাদা মেসেজে জানাব।", ch_back())
+                threading.Thread(target=ch_try_send, args=(it["id"],), daemon=True).start()
+        elif act in ("dl", "dly"):
+            it = ch_get(int(arg))
+            if not it:
+                ch_show(c, "পোস্টটা আর নেই।", ch_back())
+            elif act == "dl":
+                mk = InlineKeyboardMarkup()
+                mk.row(_B("🗑 হ্যাঁ, ডিলিট", callback_data=f"ch:dly:{it['id']}"), _B("⬅️ ফিরে যাও", callback_data=f"ch:i:{it['id']}"))
+                ch_show(c, f"ডিলিট করবেন?\n#{bn(it['id'])} {it['label']}\n{fmt_when(it['ts'])}", mk)
+            else:
+                with CH_LOCK:
+                    if it in CH_DATA["schedules"]:
+                        CH_DATA["schedules"].remove(it)
+                    ch_save()
+                ch_backup_now()
+                if it.get("own_copy") and STORAGE_CHAT:
+                    try:
+                        bot.delete_message(STORAGE_CHAT, it["src_msg"])
+                    except Exception:
+                        pass
+                ch_show(c, f"🗑 ডিলিট হয়েছে (#{bn(it['id'])})। এটা আর পাঠানো হবে না।", ch_back())
+        elif act == "posts":
+            t, mk = ch_posts_view()
+            ch_show(c, t, mk)
+        elif act in ("p", "pd", "pdy", "pp", "pu", "pe"):
+            mid = int(arg)
+            post = next((x for x in CH_DATA["posts"] if x["mid"] == mid), None)
+            if not post:
+                ch_show(c, "পোস্টটা তালিকায় নেই।", ch_back())
+            elif act == "p":
+                mk = InlineKeyboardMarkup()
+                mk.row(_B("📌 পিন", callback_data=f"ch:pp:{mid}"), _B("📍 আনপিন", callback_data=f"ch:pu:{mid}"))
+                row = [_B("🗑 ডিলিট", callback_data=f"ch:pd:{mid}")]
+                if post.get("ptype") in ("text", "caption"):
+                    row.insert(0, _B("✏️ লেখা এডিট", callback_data=f"ch:pe:{mid}"))
+                mk.row(*row)
+                mk.row(_B("⬅️ তালিকা", callback_data="ch:posts"))
+                ch_show(c, f"🗂 {post['label']}\n" + (f"🔗 {CH_LINK}/{mid}" if CH_LINK else ""), mk)
+            elif act == "pd":
+                mk = InlineKeyboardMarkup()
+                mk.row(_B("🗑 হ্যাঁ, চ্যানেল থেকে মুছো", callback_data=f"ch:pdy:{mid}"), _B("⬅️ ফিরে যাও", callback_data=f"ch:p:{mid}"))
+                ch_show(c, f"চ্যানেল থেকে মুছে ফেলবেন?\n{post['label']}", mk)
+            elif act == "pdy":
+                bot.delete_message(CHANNEL, mid)
+                with CH_LOCK:
+                    CH_DATA["posts"].remove(post)
+                    ch_save()
+                ch_show(c, "🗑 চ্যানেল থেকে মুছে ফেলা হয়েছে।", ch_back())
+            elif act == "pp":
+                bot.pin_chat_message(CHANNEL, mid, disable_notification=True)
+                post["pinned"] = True
+                ch_save()
+                _ch_answer(c, "📌 পিন হয়েছে")
+            elif act == "pu":
+                bot.unpin_chat_message(CHANNEL, mid)
+                post["pinned"] = False
+                ch_save()
+                _ch_answer(c, "📍 আনপিন হয়েছে")
+            elif act == "pe":
+                CH_STATE[uid] = {"mode": "await_edit_text", "post": post}
+                mk = InlineKeyboardMarkup()
+                mk.row(_B("❌ বাতিল", callback_data="ch:x"))
+                ch_show(c, "✏️ নতুন লেখাটা পাঠান (পুরোনো লেখার জায়গায় বসবে)।", mk)
+        elif act == "info":
+            ch = bot.get_chat(CHANNEL)
+            try:
+                cnt = bot.get_chat_member_count(CHANNEL)
+            except Exception:
+                cnt = "?"
+            ch_show(c, f"📊 {ch.title}\n👥 Subscriber: {bn(cnt)}\n🔗 {CH_LINK or CHANNEL}\n\n{(ch.description or '')[:300]}", ch_back())
+        elif act == "perm":
+            lines = []
+            try:
+                me = bot.get_me()
+                cm = bot.get_chat_member(CHANNEL, me.id)
+                if cm.status in ("administrator", "creator"):
+                    ok = lambda v: "✅" if v else "❌"
+                    lines += ["📣 চ্যানেল: Bot Admin ✅", f"{ok(getattr(cm, 'can_post_messages', True))} পোস্ট করা", f"{ok(getattr(cm, 'can_edit_messages', True))} এডিট ও পিন করা", f"{ok(getattr(cm, 'can_delete_messages', True))} ডিলিট করা"]
+                else:
+                    lines.append("📣 চ্যানেল: ❌ Bot Admin নয়। চ্যানেল → Administrators → Add → আপনার Bot।")
+            except Exception as e:
+                lines.append("📣 চ্যানেল চেক হয়নি: " + short(e, 120))
+            if STORAGE_CHAT:
+                try:
+                    sm = bot.get_chat_member(STORAGE_CHAT, bot.get_me().id)
+                    lines.append("💾 Storage গ্রুপ: " + ("Bot Admin ✅" if sm.status in ("administrator", "creator") else "❌ Bot Admin নয় (Pin করতে Admin লাগবে)"))
+                except Exception as e:
+                    lines.append("💾 Storage গ্রুপ চেক হয়নি: " + short(e, 120))
+            else:
+                lines.append("💾 STORAGE_CHAT_ID সেট নেই।")
+            ch_show(c, "\n".join(lines), ch_back())
+        elif act == "bk":
+            ok = ch_backup_now()
+            ch_show(c, "💾 Backup হয়েছে ✅" if ok else "💾 Backup হয়নি। " + (CH_BK["last_err"] or ("STORAGE_CHAT_ID সেট নেই" if not STORAGE_CHAT else "")), ch_back())
+        elif act == "help":
+            ch_show(c, ch_help_text(), ch_back())
+    except Exception as e:
+        try:
+            bot.send_message(c.message.chat.id, "❌ হয়নি: " + short(e, 250), reply_markup=ch_back())
+        except Exception:
+            pass
+    _ch_answer(c)
+
+ch_init()
+# ===================== END OF CHANNEL TOOLS BLOCK =====================
 
 @bot.callback_query_handler(func=lambda c: True)
 def buttons(c):
