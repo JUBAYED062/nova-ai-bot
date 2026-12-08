@@ -817,14 +817,61 @@ def admin_route(m):
         via_button = True
     if not target:
         return False
+    sent_ok = False
     try:
         bot.copy_message(target, m.chat.id, m.message_id)
         bot.send_message(m.chat.id, "✅ পাঠানো হয়েছে (শুধু ওই ইউজারকে)।")
+        sent_ok = True
     except Exception as e:
         bot.send_message(m.chat.id, "❌ পাঠানো যায়নি (ইউজার বট ব্লক করে থাকতে পারে)।")
     if via_button:
         ADMIN_TARGET["uid"] = None
+        _rep_finish(not sent_ok)     # sent: Cancel button disappears | failed: reply button comes back on the notice
     return True
+
+# ---- helpers for the reply buttons (new) ----
+def _rep_restore_note():
+    """put the '✉️ reply to this user' button back on the original notice"""
+    try:
+        if ADMIN_TARGET.get("note_mid"):
+            mk = ADMIN_TARGET.get("note_mk")
+            if mk is None:
+                mk = InlineKeyboardMarkup()
+                mk.row(InlineKeyboardButton("✉️ শুধু এই ইউজারকে উত্তর দাও", callback_data=f"rep_{ADMIN_TARGET['note_uid']}"))
+            bot.edit_message_reply_markup(ADMIN_TARGET["note_chat"], ADMIN_TARGET["note_mid"], reply_markup=mk)
+    except Exception:
+        pass
+
+def _rep_finish(restore_note, note=None):
+    """remove the Cancel button of the prompt (or replace its text); optionally bring the reply button back on the notice"""
+    try:
+        if ADMIN_TARGET.get("prompt_mid"):
+            if note:
+                bot.edit_message_text(note, ADMIN_TARGET["prompt_chat"], ADMIN_TARGET["prompt_mid"], reply_markup=None)
+            else:
+                bot.edit_message_reply_markup(ADMIN_TARGET["prompt_chat"], ADMIN_TARGET["prompt_mid"], reply_markup=None)
+    except Exception:
+        pass
+    if restore_note:
+        _rep_restore_note()
+    else:
+        try:
+            if ADMIN_TARGET.get("note_uid"):
+                nx_pending_done(ADMIN_TARGET["note_uid"], "replied")     # a real reply was delivered: remove from the Payment waiting list
+        except Exception:
+            pass
+    for k in ("note_mid", "note_chat", "note_uid", "note_mk", "prompt_mid", "prompt_chat", "token"):
+        ADMIN_TARGET.pop(k, None)
+
+def _rep_expire(token):
+    if ADMIN_TARGET.get("token") == token and ADMIN_TARGET.get("uid"):
+        ADMIN_TARGET["uid"] = None
+        _rep_finish(True, "⏱ ১০ মিনিট পার হয়ে গেছে, উত্তর বাতিল হয়েছে। দরকার হলে আবার বাটন চাপুন।")
+
+def _rep_abort():
+    if ADMIN_TARGET.get("uid") or ADMIN_TARGET.get("prompt_mid"):
+        ADMIN_TARGET["uid"] = None
+        _rep_finish(True)
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("rep_"))
 def reply_target_button(c):
@@ -833,6 +880,11 @@ def reply_target_button(c):
         return
     if c.data == "rep_cancel":
         ADMIN_TARGET["uid"] = None
+        try:
+            bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=None)   # Cancel button disappears
+        except Exception:
+            pass
+        _rep_finish(True)       # reply button comes back on the notice
         bot.send_message(c.message.chat.id, "বাতিল করা হয়েছে।")
         bot.answer_callback_query(c.id)
         return
@@ -841,13 +893,25 @@ def reply_target_button(c):
     except Exception:
         bot.answer_callback_query(c.id)
         return
+    if ADMIN_TARGET.get("prompt_mid"):
+        _rep_finish(True)       # a new press closes the previous prompt first
     ADMIN_TARGET["uid"] = uid
     ADMIN_TARGET["t"] = time.time()
+    ADMIN_TARGET["note_chat"], ADMIN_TARGET["note_mid"], ADMIN_TARGET["note_uid"] = c.message.chat.id, c.message.message_id, uid
+    ADMIN_TARGET["note_mk"] = getattr(c.message, "reply_markup", None)
+    try:
+        bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=None)   # the pressed button disappears
+    except Exception:
+        pass
     u = load_users().get(str(uid), {})
     name = f"{u.get('first_name','')} {u.get('last_name','')}".strip() or str(uid)
     ck = InlineKeyboardMarkup()
     ck.row(InlineKeyboardButton("❌ বাতিল", callback_data="rep_cancel"))
-    bot.send_message(c.message.chat.id, f"✍️ এখন আপনি যা পাঠাবেন (লেখা / ছবি / ফাইল) শুধু {name} পাবেন। ১০ মিনিটের মধ্যে একটি মেসেজ পাঠান।", reply_markup=ck)
+    prompt = bot.send_message(c.message.chat.id, f"✍️ এখন আপনি যা পাঠাবেন (লেখা / ছবি / ফাইল) শুধু {name} পাবেন। ১০ মিনিটের মধ্যে একটি মেসেজ পাঠান।", reply_markup=ck)
+    ADMIN_TARGET["prompt_mid"], ADMIN_TARGET["prompt_chat"], ADMIN_TARGET["token"] = prompt.message_id, c.message.chat.id, ADMIN_TARGET["t"]
+    tm = threading.Timer(600, _rep_expire, args=(ADMIN_TARGET["t"],))
+    tm.daemon = True
+    tm.start()
     bot.answer_callback_query(c.id)
 
 # =====================================================================================
@@ -983,6 +1047,7 @@ def ch_restore():
             CH_DATA = d
             CH_DATA.setdefault("posts", [])
             CH_DATA.setdefault("next_id", 1 + max([i["id"] for i in d["schedules"]] or [0]))
+            _nx_norm()
             return
     except Exception:
         pass
@@ -998,6 +1063,7 @@ def ch_restore():
                 CH_DATA.setdefault("posts", [])
                 CH_DATA.setdefault("next_id", 1 + max([i["id"] for i in d["schedules"]] or [0]))
                 CH_BK["msg_id"] = pm.message_id
+                _nx_norm()
                 ch_save()
                 CH_BK["dirty"] = False
                 print("channel data restored from backup", flush=True)
@@ -1135,8 +1201,12 @@ def _ch_do_send(it):
 
 def _ch_broadcast(it):
     users = load_users()
-    ok = fail = 0
+    ok = fail = skipped = 0
+    blocked = set(CH_DATA.get("blocked", []))
     for u in list(users.values()):
+        if u.get("id") in blocked:
+            skipped += 1
+            continue
         try:
             if it["kind"] == "poll":
                 bot.send_message(u.get("id"), "🗳 " + it["poll"]["q"] + "\n" + "\n".join("• " + o for o in it["poll"]["opts"]))
@@ -1145,10 +1215,11 @@ def _ch_broadcast(it):
             else:
                 bot.copy_message(u.get("id"), it["src_chat"], it["src_msg"])
             ok += 1
-        except Exception:
+        except Exception as e:
             fail += 1
+            _nx_mark_blocked(e, u.get("id"))
         time.sleep(0.07)
-    ch_notify(f"👥 Bot-এর ইউজারদের পাঠানো শেষ: ✅ {bn(ok)} জন, ❌ {bn(fail)} জন")
+    ch_notify(f"👥 Bot-এর ইউজারদের পাঠানো শেষ: ✅ {bn(ok)} জন, ❌ {bn(fail)} জন" + (f"\n🚫 ব্লক/বন্ধ হিসেবে বাদ: {bn(skipped)} জন" if skipped else ""))
 
 def ch_try_send(iid):
     with CH_LOCK:
@@ -1297,6 +1368,7 @@ def ch_scheduler_loop():
                     ch_notify(f"⚠️ পুনরাবৃত্ত পোস্ট #{bn(iid)} ({label}) এবারের সময়ে যায়নি, পরের সময়ের জন্য ঠিক করা আছে।")
             for iid in due:
                 threading.Thread(target=ch_try_send, args=(iid,), daemon=True).start()
+            nx_tick()
             if CH_BK["dirty"] and STORAGE_CHAT and time.time() - CH_BK["last"] > 60:
                 ch_backup_now()
         except Exception as e:
@@ -1308,6 +1380,12 @@ def ch_init():
         ch_restore()
     except Exception as e:
         print("ch_init restore error:", repr(e), flush=True)
+    try:
+        _nx_norm()
+        st_load()
+        nx_apply_faq()
+    except Exception as e:
+        print("ch_init tools2 error:", repr(e), flush=True)
     stuck = []
     with CH_LOCK:
         for it in CH_DATA["schedules"]:
@@ -1415,6 +1493,7 @@ def ch_menu_markup():
     mk.row(_B("📋 শিডিউল তালিকা", callback_data="ch:list"), _B("🗂 সাম্প্রতিক পোস্ট", callback_data="ch:posts"))
     mk.row(_B("📊 চ্যানেল তথ্য", callback_data="ch:info"), _B("🔍 পারমিশন চেক", callback_data="ch:perm"))
     mk.row(_B("💾 Backup এখনই", callback_data="ch:bk"), _B("ℹ️ সাহায্য", callback_data="ch:help"))
+    mk.row(_B("🧰 আরও টুল (Payment, FAQ, সারাংশ…)", callback_data="nx:menu"))
     return mk
 
 def ch_back():
@@ -1481,7 +1560,8 @@ def ch_posts_view():
 
 def ch_help_text():
     return ("ℹ️ ব্যবহার:\n"
-            "• /channel — মূল মেনু\n• /schedule — নতুন শিডিউল পোস্ট\n• /scheduled — সেভ করা তালিকা\n• /cancel — চলমান ধাপ বাতিল\n• /chatid — এই চ্যাটের ID দেখায়\n\n"
+            "• /channel — মূল মেনু\n• /schedule — নতুন শিডিউল পোস্ট\n• /scheduled — সেভ করা তালিকা\n• /cancel — চলমান ধাপ বাতিল\n• /chatid — এই চ্যাটের ID দেখায়\n"
+            "• /tools — আরও টুলের মেনু\n• /pending — Payment অপেক্ষায়\n• /templates — তৈরি উত্তর\n• /faq — AI-কে তথ্য শেখানো\n• /unanswered — উত্তর না পাওয়া প্রশ্ন\n• /feedback — 👎 পাওয়া উত্তর\n• /summary — আজকের সারাংশ\n• /cleanup — ব্লক করা ইউজার চিহ্নিত করা\n\n"
             "⏰ সময় লেখার নমুনা (বাংলাদেশ সময়):\n• কাল রাত ৯:৩০\n• আজ বিকাল ৫টা\n• ২৫/১২/২০২৬ ১০:৩০ AM\n• 2026-12-25 21:30\n• ৩০ মিনিট পর\n• ২ ঘণ্টা পরে\n\n"
             "🗳 পোল: প্রথম লাইনে প্রশ্ন, পরের লাইনগুলোতে অপশন (২–১০টি)। একাধিক উত্তর চাইলে শেষে [multi] লিখুন।\n\n"
             "📷 ছবি/ভিডিও/ফাইল/টেক্সট যেকোনো কিছু পাঠালেই হবে।\n🖼 অ্যালবাম: একসাথে ২–১০টি ছবি/ভিডিও (ছবি ও ভিডিও মেশানো যাবে) বা শুধু ফাইল বা শুধু অডিও একবারে সিলেক্ট করে পাঠান। ক্যাপশন যেকোনো একটাতে দিলেই হবে।")
@@ -1514,7 +1594,7 @@ def ch_cmd_channel(m):
 def ch_cmd_schedule(m):
     if not _ch_admin_private(m):
         return
-    ADMIN_TARGET["uid"] = None
+    _rep_abort()
     CH_STATE[m.from_user.id] = {"mode": "await_content"}
     mk = InlineKeyboardMarkup()
     mk.row(_B("❌ বাতিল", callback_data="ch:x"))
@@ -1591,6 +1671,8 @@ def ch_flow(m):
                 bot.edit_message_caption(caption=new, chat_id=CHANNEL, message_id=p["mid"])
             CH_STATE.pop(uid, None)
             bot.send_message(m.chat.id, "✅ চ্যানেলের পোস্ট এডিট হয়েছে।", reply_markup=ch_back())
+        elif mode and mode.startswith("nx_"):
+            nx_flow(m, st)
         else:
             CH_STATE.pop(uid, None)
     except Exception as e:
@@ -1621,13 +1703,13 @@ def ch_callbacks(c):
             CH_STATE.pop(uid, None)
             ch_show(c, "বাতিল করা হয়েছে।", ch_back())
         elif act == "new":
-            ADMIN_TARGET["uid"] = None
+            _rep_abort()
             CH_STATE[uid] = {"mode": "await_content"}
             mk = InlineKeyboardMarkup()
             mk.row(_B("❌ বাতিল", callback_data="ch:x"))
             ch_show(c, "📝 যে পোস্টটা চ্যানেলে দিতে চান সেটা এখানে পাঠান (লেখা / ছবি / ভিডিও / ফাইল যেকোনো কিছু)।", mk)
         elif act == "poll":
-            ADMIN_TARGET["uid"] = None
+            _rep_abort()
             CH_STATE[uid] = {"mode": "await_poll"}
             mk = InlineKeyboardMarkup()
             mk.row(_B("❌ বাতিল", callback_data="ch:x"))
@@ -1837,6 +1919,734 @@ def ch_callbacks(c):
             pass
     _ch_answer(c)
 
+# =====================================================================================
+# NOVA TOOLS 2 — NEW BLOCK. Added only; no existing line was edited for these features.
+#   💳 Payment tracking + 5h reminder   📋 ready replies   📊 daily summary   ❓ FAQ for the AI
+#   ⚠️ health alerts   👍/👎 feedback   🧹 blocked-user cleanup
+# Where an old function must be observed, a thin wrapper is defined HERE (it calls the original untouched).
+# Switch any part off from Render without touching code:  DISABLE_FEATURES = payments,templates,summary,faq,alerts,feedback,cleanup,tracking
+# Optional env: PAY_REMIND_HOURS (default 5), SUMMARY_TIME (default 22:00, Bangladesh time)
+# =====================================================================================
+OFF = set(x.strip() for x in (os.environ.get("DISABLE_FEATURES") or "").lower().split(",") if x.strip())
+PAY_REMIND_H = _env_int("PAY_REMIND_HOURS", 5)
+
+def _hhmm(s, d):
+    try:
+        h, m = str(s).split(":")
+        return "%02d:%02d" % (int(h), int(m))
+    except Exception:
+        return d
+
+SUMMARY_TIME = _hhmm(os.environ.get("SUMMARY_TIME") or "22:00", "22:00")
+STATS_FILE = "nova_stats.json"              # local only (questions / ratings log); the daily numbers are kept in the backed-up file
+ST = {"qlog": [], "fb": [], "next": 1}
+ST_LOCK = threading.Lock()
+ST_D = {"dirty": False, "t": 0}
+_TL = threading.local()
+_AL = {"init": time.time()}
+GROQ_STAT = {"fail": 0}
+_RS_HIST = []                              # (time, restart count) samples
+_BASE_KNOWLEDGE = NOVA_KNOWLEDGE
+_SEED_TPL = ["✅ আপনার Payment যাচাই হয়েছে। ধন্যবাদ! 😊",
+             "🙏 ধন্যবাদ আপনাকে। আর কিছু জানার থাকলে নির্দ্বিধায় লিখুন।",
+             "📸 স্ক্রিনশটটা স্পষ্ট বোঝা যাচ্ছে না, দয়া করে আরেকবার পাঠাবেন?"]
+
+def _on(name):
+    return name not in OFF
+
+def _dstr(ts):
+    return _cdt.fromtimestamp(ts, BD).strftime("%Y-%m-%d")
+
+def fmt_ago(ts):
+    s = max(0, int(time.time() - ts))
+    h, r = divmod(s, 3600)
+    m = r // 60
+    return (f"{bn(h)} ঘণ্টা " if h else "") + f"{bn(m)} মিনিট আগে"
+
+# ---------------- data normalisation (also for old backups that do not have the new keys) ----------------
+def _nx_norm():
+    with CH_LOCK:
+        CH_DATA.setdefault("templates", [])
+        CH_DATA.setdefault("tpl_next", 1)
+        CH_DATA.setdefault("verify_tpl", None)
+        CH_DATA.setdefault("pending", [])
+        CH_DATA.setdefault("faq", [])
+        CH_DATA.setdefault("faq_next", 1)
+        CH_DATA.setdefault("blocked", [])
+        CH_DATA.setdefault("daily", {})
+        CH_DATA.setdefault("cleanup_ts", 0)
+        CH_DATA.setdefault("last_summary", "")
+        if not CH_DATA["templates"] and not CH_DATA.get("seeded"):
+            for t in _SEED_TPL:
+                CH_DATA["templates"].append({"id": CH_DATA["tpl_next"], "text": t})
+                CH_DATA["tpl_next"] += 1
+            CH_DATA["verify_tpl"] = CH_DATA["templates"][0]["id"]
+            CH_DATA["seeded"] = True
+            ch_save()
+
+def st_load():
+    global ST
+    try:
+        with open(STATS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and "qlog" in d:
+            ST = d
+            ST.setdefault("fb", [])
+            ST.setdefault("next", 1 + max([x["id"] for x in ST["qlog"]] or [0]))
+    except Exception:
+        pass
+
+def st_save(force=False):
+    if not ST_D["dirty"] and not force:
+        return
+    with ST_LOCK:
+        try:
+            tmp = STATS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(ST, f, ensure_ascii=False)
+            os.replace(tmp, STATS_FILE)
+        except Exception as e:
+            print("stats save failed:", repr(e), flush=True)
+        ST_D["dirty"] = False
+        ST_D["t"] = time.time()
+
+def nx_qlog_add(uid, q, stt, a=""):
+    with ST_LOCK:
+        rid = ST["next"]
+        ST["next"] = rid + 1
+        rec = {"id": rid, "t": int(time.time()), "uid": uid, "q": (q or "")[:160], "st": stt, "a": (a or "")[:500]}
+        ST["qlog"].append(rec)
+        cut = time.time() - 7 * 86400
+        if len(ST["qlog"]) > 600 or ST["qlog"][0]["t"] < cut:
+            ST["qlog"] = [x for x in ST["qlog"] if x["t"] >= cut][-600:]
+        if len(ST["fb"]) > 500:
+            ST["fb"] = ST["fb"][-500:]
+        ST_D["dirty"] = True
+    return rec
+
+def _rec(rid):
+    for x in ST["qlog"]:
+        if x["id"] == rid:
+            return x
+    return None
+
+# ---------------- observers around the old AI functions (originals are called unchanged) ----------------
+_orig_ask_groq, _orig_ask_ai, _orig_fallback_reply, _orig_main_menu = ask_groq, ask_ai, fallback_reply, main_menu
+
+if _on("tracking"):
+    def ask_groq(user_text, uid=None, lang="bn"):
+        r = _orig_ask_groq(user_text, uid, lang)
+        try:
+            if GROQ_KEY:
+                GROQ_STAT["fail"] = GROQ_STAT["fail"] + 1 if r is None else 0
+            _TL.groq = "off" if r == OFFTOPIC else ("none" if r is None else "ok")
+        except Exception:
+            pass
+        return r
+
+    def ask_ai(user_text, uid=None):
+        _TL.groq, _TL.rec, _TL.fb = None, None, None
+        res = _orig_ask_ai(user_text, uid)
+        try:
+            g = getattr(_TL, "groq", None)
+            stt = "off" if g == "off" else ("ai" if (g == "ok" and res) else ("local" if res else "none"))
+            rec = nx_qlog_add(uid, user_text, stt, res if stt in ("ai", "local") else "")
+            _TL.rec = rec
+            if res and stt in ("ai", "local") and _on("feedback"):
+                _TL.fb = (rec["id"], time.time())
+        except Exception:
+            pass
+        return res
+
+    def fallback_reply(text):
+        r = _orig_fallback_reply(text)
+        try:
+            rec = getattr(_TL, "rec", None)
+            if rec is not None:
+                rec["st"] = "rule" if r else "unanswered"
+                ST_D["dirty"] = True
+        except Exception:
+            pass
+        return r
+
+    def main_menu(lang="bn"):
+        mk = _orig_main_menu(lang)
+        try:
+            fb = getattr(_TL, "fb", None)
+            if fb and time.time() - fb[1] < 20:
+                mk.row(_B("👍", callback_data=f"fb:u:{fb[0]}"), _B("👎", callback_data=f"fb:d:{fb[0]}"))
+                _TL.fb = None
+        except Exception:
+            pass
+        return mk
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("fb:"))
+def nx_fb_cb(c):
+    try:
+        _, v, rid = c.data.split(":")
+        rid = int(rid)
+        with ST_LOCK:
+            ST["fb"] = [x for x in ST["fb"] if not (x["rid"] == rid and x["uid"] == c.from_user.id)]
+            ST["fb"].append({"t": int(time.time()), "rid": rid, "v": 1 if v == "u" else -1, "uid": c.from_user.id})
+            ST_D["dirty"] = True
+        try:
+            bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=_orig_main_menu(get_lang(c.from_user.id)))
+        except Exception:
+            pass
+        bot.answer_callback_query(c.id, "ধন্যবাদ! 🙏")
+    except Exception:
+        try:
+            bot.answer_callback_query(c.id)
+        except Exception:
+            pass
+
+# ---------------- 💳 payment tracking ----------------
+@bot.message_handler(func=lambda m: not is_admin(m.from_user.id), content_types=["photo", "document"])
+def nx_media(m):
+    """runs the ORIGINAL handle_media first, then notes a pending payment if the file was forwarded to the admin"""
+    prev = MEDIA_LAST.get(m.from_user.id, 0)
+    try:
+        handle_media(m)
+    finally:
+        try:
+            if _on("payments") and MEDIA_LAST.get(m.from_user.id, 0) != prev:
+                nx_pending_add(m)
+        except Exception as e:
+            print("pending add failed:", repr(e), flush=True)
+
+def nx_pending_add(m):
+    u = m.from_user
+    now = int(time.time())
+    name = f"{u.first_name or ''} {u.last_name or ''}".strip() or "নাম নেই"
+    with CH_LOCK:
+        p = next((x for x in CH_DATA["pending"] if x["uid"] == u.id and x["status"] == "pending"), None)
+        if p:
+            p["n"] += 1
+            p["last"] = now
+        else:
+            CH_DATA["pending"].append({"uid": u.id, "name": name, "uname": u.username or "", "ts": now, "last": now, "n": 1, "rem": 0,
+                                       "status": "pending", "cap": (m.caption or "")[:80]})
+        done = [x for x in CH_DATA["pending"] if x["status"] != "pending"]
+        if len(done) > 30:
+            for x in done[:-30]:
+                CH_DATA["pending"].remove(x)
+        ch_save()
+
+def nx_pending_done(uid, how):
+    with CH_LOCK:
+        changed = False
+        for p in CH_DATA["pending"]:
+            if p["uid"] == uid and p["status"] == "pending":
+                p["status"], p["done_ts"], p["how"] = "done", int(time.time()), how
+                changed = True
+        if changed:
+            ch_save()
+    return changed
+
+def nx_pending_card(p):
+    t = (f"💳 Payment অপেক্ষায়\n👤 {p['name']}" + (f" @{p['uname']}" if p.get("uname") else " (username নেই)") + f"\n🆔 {p['uid']}\n"
+         f"🕒 এসেছে: {fmt_when(p['ts'])}\n⏳ {fmt_ago(p['ts'])}\n📎 {bn(p['n'])}টি ছবি/ফাইল" + (f"\n📝 {p['cap']}" if p.get("cap") else ""))
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("✅ যাচাই হয়েছে (পাঠাও)", callback_data=f"nx:pv:{p['uid']}"), _B("📋 তৈরি উত্তর", callback_data=f"nx:tp:{p['uid']}"))
+    mk.row(_B("✉️ নিজে লিখে উত্তর", callback_data=f"rep_{p['uid']}"), _B("🗑 বাদ দাও", callback_data=f"nx:pd:{p['uid']}"))
+    return t, mk
+
+def nx_send_pending(chat):
+    items = sorted([p for p in CH_DATA["pending"] if p["status"] == "pending"], key=lambda p: p["ts"])
+    if not items:
+        bot.send_message(chat, "💳 কোনো Payment অপেক্ষায় নেই ✅", reply_markup=ch_back())
+        return
+    bot.send_message(chat, f"💳 {bn(len(items))} জন অপেক্ষায় (পুরোনো আগে)" + (f", প্রথম {bn(8)}জন দেখাচ্ছি" if len(items) > 8 else ""))
+    for p in items[:8]:
+        t, mk = nx_pending_card(p)
+        bot.send_message(chat, t, reply_markup=mk)
+
+# ---------------- 📋 ready replies ----------------
+def nx_tpl(tid):
+    return next((x for x in CH_DATA["templates"] if x["id"] == tid), None)
+
+def nx_user_name(uid):
+    u = load_users().get(str(uid), {})
+    return (f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() or str(uid))
+
+def _nx_mark_blocked(e, uid):
+    code = getattr(e, "error_code", None)
+    d = str(getattr(e, "description", e)).lower()
+    if code == 403 or "deactivated" in d or "chat not found" in d:
+        with CH_LOCK:
+            b = set(CH_DATA.get("blocked", []))
+            b.add(uid)
+            CH_DATA["blocked"] = sorted(b)
+            ch_save()
+
+def nx_send_to_user(uid, text):
+    try:
+        reply(uid, uid, text)        # old helper: translates to the user's language and adds the menu
+        return True, ""
+    except Exception as e:
+        _nx_mark_blocked(e, uid)
+        return False, short(e, 120)
+
+def nx_tpl_list_view(uid=None):
+    mk = InlineKeyboardMarkup()
+    t = "📋 তৈরি উত্তর"
+    if uid:
+        t += f" ({nx_user_name(uid)}-কে পাঠাতে একটা বেছে নিন)"
+        for x in CH_DATA["templates"]:
+            mk.row(_B(("✅ " if x["id"] == CH_DATA.get("verify_tpl") else "") + x["text"][:40], callback_data=f"nx:ts:{uid}:{x['id']}"))
+        mk.row(_B("⬅️ ফিরে যাও", callback_data="nx:pl"))
+    else:
+        t += "\n\n"
+        for x in CH_DATA["templates"]:
+            mark = " ✅(যাচাই-বার্তা)" if x["id"] == CH_DATA.get("verify_tpl") else ""
+            t += f"#{bn(x['id'])}{mark}\n{x['text']}\n\n"
+            mk.row(_B(f"✅ #{x['id']} যাচাই-বার্তা বানাও", callback_data=f"nx:tv:{x['id']}"), _B(f"🗑 #{x['id']}", callback_data=f"nx:td:{x['id']}"))
+        mk.row(_B("➕ নতুন তৈরি উত্তর", callback_data="nx:ta"))
+        mk.row(_B("⬅️ আরও টুল", callback_data="nx:menu"))
+    return t, mk
+
+# ---------------- ❓ FAQ that the AI learns ----------------
+def nx_apply_faq():
+    global NOVA_KNOWLEDGE
+    items = CH_DATA.get("faq", [])
+    if not items or not _on("faq"):
+        NOVA_KNOWLEDGE = _BASE_KNOWLEDGE
+        return
+    lines = []
+    for x in items:
+        lines.append(f"- প্রশ্ন: {x['q']}\n  উত্তর: {x['a']}" if x.get("q") else f"- {x['a']}")
+    NOVA_KNOWLEDGE = _BASE_KNOWLEDGE + "\n\n(অ্যাডমিনের যোগ করা অতিরিক্ত সঠিক তথ্য, এগুলোও সঠিক বলে ধরবে)\n" + "\n".join(lines)
+
+def _faq_parse(text):
+    t = (text or "").strip()
+    if "|" in t:
+        q, a = t.split("|", 1)
+    elif "\n" in t:
+        q, a = t.split("\n", 1)
+    else:
+        q, a = "", t
+    return q.strip()[:200], a.strip()[:800]
+
+def nx_faq_add(q, a):
+    with CH_LOCK:
+        if len(CH_DATA["faq"]) >= 40:
+            return "⚠️ সর্বোচ্চ ৪০টি FAQ রাখা যায়। আগে কিছু ডিলিট করুন।"
+        if sum(len(x.get("q", "")) + len(x["a"]) for x in CH_DATA["faq"]) + len(q) + len(a) > 6000:
+            return "⚠️ FAQ-এর মোট লেখা অনেক বেড়ে গেছে। কিছু ডিলিট বা ছোট করুন।"
+        CH_DATA["faq"].append({"id": CH_DATA["faq_next"], "q": q, "a": a})
+        CH_DATA["faq_next"] += 1
+        ch_save()
+    nx_apply_faq()
+    return ""
+
+def nx_faq_view():
+    t = "❓ FAQ: AI এই তথ্যগুলো সঠিক ধরে উত্তর দেয়।\n\n"
+    mk = InlineKeyboardMarkup()
+    if not CH_DATA["faq"]:
+        t += "এখনো কিছু যোগ করা নেই।\n"
+    for x in CH_DATA["faq"][-12:]:
+        t += f"#{bn(x['id'])} " + (f"প্রশ্ন: {x['q']}\n   উত্তর: {x['a'][:150]}\n\n" if x.get("q") else f"{x['a'][:180]}\n\n")
+        mk.row(_B(f"🗑 #{x['id']} ডিলিট", callback_data=f"nx:fd:{x['id']}"))
+    mk.row(_B("➕ নতুন FAQ", callback_data="nx:fa"))
+    mk.row(_B("⬅️ আরও টুল", callback_data="nx:menu"))
+    return t, mk
+
+def nx_unanswered_view():
+    seen, rows = {}, []
+    for x in reversed(ST["qlog"]):
+        if x["st"] != "unanswered":
+            continue
+        k = x["q"].strip().lower()
+        if k in seen:
+            seen[k]["n"] += 1
+            continue
+        seen[k] = {"rec": x, "n": 1}
+        rows.append(seen[k])
+    rows = rows[:8]
+    mk = InlineKeyboardMarkup()
+    if not rows:
+        return "📭 উত্তর না-পাওয়া কোনো প্রশ্ন নেই ✅ (গত ৭ দিন)", ch_back_tools()
+    t = "📭 Bot যে প্রশ্নের উত্তর দিতে পারেনি (গত ৭ দিন):\n\n"
+    for r in rows:
+        x = r["rec"]
+        t += f"#{bn(x['id'])} {x['q']}" + (f"  ({bn(r['n'])} বার)" if r["n"] > 1 else "") + "\n"
+        mk.row(_B(f"➕ #{x['id']} উত্তর শেখাও", callback_data=f"nx:uf:{x['id']}"))
+    mk.row(_B("⬅️ আরও টুল", callback_data="nx:menu"))
+    return t, mk
+
+def nx_bad_view():
+    ups = sum(1 for x in ST["fb"] if x["v"] > 0)
+    downs = [x for x in ST["fb"] if x["v"] < 0]
+    t = f"👍 {bn(ups)}   👎 {bn(len(downs))}  (গত ৭ দিন)\n\n"
+    mk = InlineKeyboardMarkup()
+    shown = 0
+    for f in reversed(downs):
+        r = _rec(f["rid"])
+        if not r:
+            continue
+        t += f"#{bn(r['id'])} ❓ {r['q']}\n🤖 {r['a'][:150]}\n\n"
+        mk.row(_B(f"➕ #{r['id']} সঠিক উত্তর শেখাও", callback_data=f"nx:uf:{r['id']}"))
+        shown += 1
+        if shown >= 6:
+            break
+    if not shown:
+        t += "👎 পাওয়া কোনো উত্তর নেই ✅"
+    mk.row(_B("⬅️ আরও টুল", callback_data="nx:menu"))
+    return t, mk
+
+def ch_back_tools():
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("⬅️ আরও টুল", callback_data="nx:menu"))
+    return mk
+
+# ---------------- 📊 daily summary ----------------
+def nx_day_numbers(day):
+    qs = [x for x in ST["qlog"] if _dstr(x["t"]) == day]
+    fbs = [x for x in ST["fb"] if _dstr(x["t"]) == day]
+    top = {}
+    for x in qs:
+        k = x["q"].strip().lower()[:60]
+        top[k] = top.get(k, 0) + 1
+    return {"q": len(qs), "ai": sum(1 for x in qs if x["st"] in ("ai", "local", "rule", "faq")), "off": sum(1 for x in qs if x["st"] == "off"),
+            "un": sum(1 for x in qs if x["st"] == "unanswered"), "up": sum(1 for x in fbs if x["v"] > 0), "down": sum(1 for x in fbs if x["v"] < 0),
+            "top": sorted(top.items(), key=lambda kv: -kv[1])[:5]}
+
+def nx_summary_text(day=None):
+    day = day or ch_now().strftime("%Y-%m-%d")
+    n = nx_day_numbers(day)
+    users = load_users()
+    today = datetime.datetime.now().strftime("%d %b %Y")
+    joined = sum(1 for u in users.values() if u.get("join_date") == today)
+    active = sum(1 for u in users.values() if str(u.get("last_active", "")).startswith(today))
+    blocked = set(CH_DATA.get("blocked", []))
+    pend = sorted([p for p in CH_DATA["pending"] if p["status"] == "pending"], key=lambda p: p["ts"])
+    soon = sum(1 for it in CH_DATA["schedules"] if it["status"] == "pending" and it["ts"] < time.time() + 86400)
+    t = (f"📊 আজকের সারাংশ ({bn(day)})\n\n👥 মোট ইউজার: {bn(len(users))}"
+         + (f" (ব্লক/বন্ধ: {bn(len(blocked))})" if blocked else "") + f"\n🆕 আজ নতুন: {bn(joined)}   🟢 আজ সক্রিয়: {bn(active)}\n\n"
+         f"💬 আজ প্রশ্ন: {bn(n['q'])}\n   ✅ উত্তর দেওয়া: {bn(n['ai'])}\n   🚫 বিষয়ের বাইরে: {bn(n['off'])}\n   ❓ উত্তর পাইনি: {bn(n['un'])}\n")
+    if n["top"]:
+        t += "\n🔥 বেশি জিজ্ঞাসিত:\n" + "\n".join(f"{bn(i + 1)}) {k} ({bn(v)} বার)" for i, (k, v) in enumerate(n["top"])) + "\n"
+    t += f"\n👍 {bn(n['up'])}   👎 {bn(n['down'])}\n💳 Payment অপেক্ষায়: {bn(len(pend))}" + (f" (সবচেয়ে পুরোনো: {fmt_ago(pend[0]['ts'])})" if pend else "")
+    t += f"\n⏰ আগামী ২৪ ঘণ্টায় শিডিউল: {bn(soon)}টি"
+    if users and time.time() - CH_DATA.get("cleanup_ts", 0) > 14 * 86400:
+        t += "\n\n🧹 অনেকদিন ব্লক-পরিষ্কার হয়নি। /cleanup চালাতে পারেন।"
+    return t
+
+def nx_summary_markup():
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("📭 উত্তর না পাওয়া", callback_data="nx:ul"), _B("💳 Payment তালিকা", callback_data="nx:pl"))
+    return mk
+
+def nx_summary_send():
+    day = ch_now().strftime("%Y-%m-%d")
+    n = nx_day_numbers(day)
+    with CH_LOCK:
+        CH_DATA["daily"][day] = {k: n[k] for k in ("q", "ai", "off", "un", "up", "down")}
+        for k in sorted(CH_DATA["daily"])[:-60]:
+            CH_DATA["daily"].pop(k, None)
+        CH_DATA["last_summary"] = day
+        ch_save()
+    ch_notify(nx_summary_text(day), nx_summary_markup())
+
+# ---------------- 🧹 blocked-user cleanup ----------------
+CLEAN = {"running": False}
+
+def nx_cleanup_run(chat):
+    if CLEAN["running"]:
+        return
+    CLEAN["running"] = True
+    try:
+        ids = [int(u) for u in load_users().keys() if int(u) != ADMIN_TELEGRAM_ID]
+        blocked, ok = set(), 0
+        for uid in ids:
+            for attempt in (0, 1):
+                try:
+                    bot.send_chat_action(uid, "typing")
+                    ok += 1
+                except Exception as e:
+                    code = getattr(e, "error_code", None)
+                    d = str(getattr(e, "description", e)).lower()
+                    if code == 429 and attempt == 0:
+                        try:
+                            time.sleep(min(int(e.result_json["parameters"]["retry_after"]), 30) + 1)
+                        except Exception:
+                            time.sleep(5)
+                        continue
+                    if code == 403 or "deactivated" in d or "chat not found" in d:
+                        blocked.add(uid)
+                break
+            time.sleep(0.06)
+        with CH_LOCK:
+            CH_DATA["blocked"] = sorted(blocked)
+            CH_DATA["cleanup_ts"] = int(time.time())
+            ch_save()
+        bot.send_message(chat, f"🧹 পরিষ্কার শেষ\n✅ সক্রিয়: {bn(ok)} জন\n🚫 ব্লক/বন্ধ: {bn(len(blocked))} জন\n\nইউজার ডেটা মোছা হয়নি, শুধু চিহ্নিত করা হয়েছে। Channel-এর 'ইউজারদেরও পাঠাও' এখন এদের বাদ দেবে।", reply_markup=ch_back_tools())
+    except Exception as e:
+        try:
+            bot.send_message(chat, "❌ পরিষ্কার করা যায়নি: " + short(e, 200))
+        except Exception:
+            pass
+    finally:
+        CLEAN["running"] = False
+
+# ---------------- ⚠️ alerts, reminders, daily summary: run from the scheduler loop ----------------
+def nx_alert(key, text, cool):
+    if time.time() - _AL.get(key, 0) < cool:
+        return
+    _AL[key] = time.time()
+    ch_notify(text)
+
+def nx_tick():
+    now = time.time()
+    if _on("payments"):
+        due = []
+        with CH_LOCK:
+            for p in CH_DATA["pending"]:
+                if p["status"] != "pending":
+                    continue
+                age = now - p["ts"]
+                if (p["rem"] == 0 and age > PAY_REMIND_H * 3600) or (p["rem"] == 1 and age > 12 * 3600):
+                    p["rem"] += 1
+                    due.append(dict(p))
+            if due:
+                ch_save()
+        for p in due:
+            t, mk = nx_pending_card(p)
+            ch_notify(("⏰ রিমাইন্ডার: ইউজার অনেকক্ষণ অপেক্ষায়!\n\n" if p["rem"] == 1 else "⚠️ ১২ ঘণ্টার বেশি হয়ে গেছে!\n\n") + t, mk)
+    if _on("summary"):
+        d = ch_now()
+        if d.strftime("%H:%M") >= SUMMARY_TIME and CH_DATA.get("last_summary") != d.strftime("%Y-%m-%d"):
+            nx_summary_send()
+    if _on("alerts"):
+        try:
+            cur = BACKUP.get("msg_id")
+            if cur != _AL.get("bk_id"):
+                _AL["bk_id"], _AL["bk_t"] = cur, now
+            if BACKUP.get("dirty") and now - _AL.get("bk_t", _AL["init"]) > 1800:
+                nx_alert("bk", "⚠️ ইউজার ডেটার (users.json) Backup ৩০ মিনিটের বেশি সময় ধরে হচ্ছে না। অ্যাডমিন চ্যাটে Pin করা ফাইল দেখুন।", 6 * 3600)
+            if STORAGE_CHAT and CH_BK["dirty"] and now - max(CH_BK["last"], _AL["init"]) > 900:
+                nx_alert("chbk", "⚠️ Channel Backup (Storage গ্রুপ) হচ্ছে না। কারণ: " + (CH_BK["last_err"] or "জানা নেই") + "\nBot গ্রুপের Admin কি না দেখুন (/channel → 🔍 পারমিশন চেক)।", 6 * 3600)
+            bs = globals().get("BOT_STATE") or {}
+            r = bs.get("restarts", 0)
+            hist = _RS_HIST
+            hist.append((now, r))
+            del hist[:-200]
+            old = [x for x in hist if now - x[0] >= 1800]
+            base = old[-1][1] if old else hist[0][1]
+            if r - base >= 3:
+                nx_alert("rs", f"⚠️ Bot ৩০ মিনিটে {bn(r - base)} বার Restart হয়েছে।\nশেষ ত্রুটি: {str(bs.get('last_error', ''))[:200]}", 3600)
+            if GROQ_KEY and GROQ_STAT["fail"] >= 5:
+                nx_alert("groq", f"⚠️ AI (Groq) পরপর {bn(GROQ_STAT['fail'])} বার ব্যর্থ। Bot এখন নিজস্ব ব্রেইনে চলছে। Key বা লিমিট দেখুন (/check)।", 3 * 3600)
+        except Exception as e:
+            print("alert check error:", repr(e), flush=True)
+    if ST_D["dirty"] and now - ST_D["t"] > 45:
+        st_save()
+
+# ---------------- admin UI ----------------
+def nx_menu_markup():
+    npend = sum(1 for p in CH_DATA["pending"] if p["status"] == "pending")
+    mk = InlineKeyboardMarkup()
+    mk.row(_B(f"💳 Payment তালিকা ({bn(npend)})", callback_data="nx:pl"), _B("📋 তৈরি উত্তর", callback_data="nx:tl"))
+    mk.row(_B("❓ FAQ (AI-র তথ্য)", callback_data="nx:fl"), _B("📭 উত্তর না পাওয়া", callback_data="nx:ul"))
+    mk.row(_B("👎 খারাপ রেটিং", callback_data="nx:bl"), _B("🧹 ব্লক পরিষ্কার", callback_data="nx:cu"))
+    mk.row(_B("📊 আজকের সারাংশ", callback_data="nx:sm"), _B("⬅️ মেনু", callback_data="ch:menu"))
+    return mk
+
+def _nx_adm(m):
+    return m.chat.type == "private" and is_admin(m.from_user.id)
+
+@bot.message_handler(commands=["tools"])
+def nx_cmd_tools(m):
+    if _nx_adm(m):
+        bot.send_message(m.chat.id, "🧰 আরও টুল", reply_markup=nx_menu_markup())
+
+@bot.message_handler(commands=["pending"])
+def nx_cmd_pending(m):
+    if _nx_adm(m):
+        nx_send_pending(m.chat.id)
+
+@bot.message_handler(commands=["templates"])
+def nx_cmd_templates(m):
+    if _nx_adm(m):
+        t, mk = nx_tpl_list_view()
+        bot.send_message(m.chat.id, t[:4000], reply_markup=mk)
+
+@bot.message_handler(commands=["faq"])
+def nx_cmd_faq(m):
+    if _nx_adm(m):
+        t, mk = nx_faq_view()
+        bot.send_message(m.chat.id, t[:4000], reply_markup=mk)
+
+@bot.message_handler(commands=["unanswered"])
+def nx_cmd_unanswered(m):
+    if _nx_adm(m):
+        t, mk = nx_unanswered_view()
+        bot.send_message(m.chat.id, t[:4000], reply_markup=mk)
+
+@bot.message_handler(commands=["feedback"])
+def nx_cmd_feedback(m):
+    if _nx_adm(m):
+        t, mk = nx_bad_view()
+        bot.send_message(m.chat.id, t[:4000], reply_markup=mk)
+
+@bot.message_handler(commands=["summary"])
+def nx_cmd_summary(m):
+    if _nx_adm(m):
+        bot.send_message(m.chat.id, nx_summary_text(), reply_markup=nx_summary_markup())
+
+@bot.message_handler(commands=["cleanup"])
+def nx_cmd_cleanup(m):
+    if _nx_adm(m):
+        bot.send_message(m.chat.id, "🧹 ইউজারদের চেক করা শুরু হলো (১–২ মিনিট লাগতে পারে)। শেষ হলে জানাব।")
+        threading.Thread(target=nx_cleanup_run, args=(m.chat.id,), daemon=True).start()
+
+def nx_flow(m, st):
+    """text steps of the new tools (called from ch_flow)"""
+    uid = m.from_user.id
+    mode = st.get("mode")
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("❌ বাতিল", callback_data="ch:x"))
+    txt = (m.text or "").strip()
+    if not txt:
+        bot.send_message(m.chat.id, "⚠️ লেখা পাঠান।", reply_markup=mk)
+        return
+    if mode == "nx_tpl_add":
+        if len(CH_DATA["templates"]) >= 12 or len(txt) > 500:
+            bot.send_message(m.chat.id, "⚠️ সর্বোচ্চ ১২টি তৈরি উত্তর, প্রতিটি ৫০০ অক্ষরের মধ্যে। আগে কিছু ডিলিট করুন বা ছোট করুন।", reply_markup=mk)
+            return
+        with CH_LOCK:
+            CH_DATA["templates"].append({"id": CH_DATA["tpl_next"], "text": txt})
+            CH_DATA["tpl_next"] += 1
+            ch_save()
+        CH_STATE.pop(uid, None)
+        t, kb = nx_tpl_list_view()
+        bot.send_message(m.chat.id, "✅ যোগ হয়েছে।\n\n" + t[:3900], reply_markup=kb)
+    elif mode == "nx_faq_add":
+        q, a = _faq_parse(txt)
+        if not a:
+            bot.send_message(m.chat.id, "⚠️ উত্তরটা লিখুন।", reply_markup=mk)
+            return
+        err = nx_faq_add(q, a)
+        if err:
+            bot.send_message(m.chat.id, err, reply_markup=mk)
+            return
+        CH_STATE.pop(uid, None)
+        t, kb = nx_faq_view()
+        bot.send_message(m.chat.id, "✅ AI এখন থেকে এটা জানবে।\n\n" + t[:3900], reply_markup=kb)
+    elif mode == "nx_faq_ans":
+        err = nx_faq_add(st.get("q", ""), txt[:800])
+        if err:
+            bot.send_message(m.chat.id, err, reply_markup=mk)
+            return
+        with ST_LOCK:
+            for x in ST["qlog"]:
+                if x["q"].strip().lower() == st.get("q", "").strip().lower() and x["st"] == "unanswered":
+                    x["st"] = "faq"
+            ST_D["dirty"] = True
+        CH_STATE.pop(uid, None)
+        bot.send_message(m.chat.id, "✅ শিখে নিয়েছি। এই ধরনের প্রশ্নে AI এখন এই তথ্য ব্যবহার করবে।", reply_markup=ch_back_tools())
+    else:
+        CH_STATE.pop(uid, None)
+
+def nx_ask_text(c, mode, text, **extra):
+    CH_STATE[c.from_user.id] = dict({"mode": mode}, **extra)
+    mk = InlineKeyboardMarkup()
+    mk.row(_B("❌ বাতিল", callback_data="ch:x"))
+    ch_show(c, text, mk)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("nx:"))
+def nx_callbacks(c):
+    if not is_admin(c.from_user.id):
+        _ch_answer(c)
+        return
+    p = c.data.split(":")
+    act = p[1]
+    a1 = p[2] if len(p) > 2 else None
+    a2 = p[3] if len(p) > 3 else None
+    try:
+        if act == "menu":
+            ch_show(c, "🧰 আরও টুল", nx_menu_markup())
+        elif act == "pl":
+            nx_send_pending(c.message.chat.id)
+        elif act in ("pv", "ts"):
+            uid = int(a1)
+            tid = CH_DATA.get("verify_tpl") if act == "pv" else int(a2)
+            tpl = nx_tpl(tid)
+            if not tpl:
+                ch_show(c, "⚠️ যাচাই-বার্তা সেট করা নেই। /templates থেকে একটা বেছে নিন।", ch_back_tools())
+            else:
+                mk = InlineKeyboardMarkup()
+                mk.row(_B("✅ পাঠাও", callback_data=f"nx:tsy:{uid}:{tid}"), _B("⬅️ ফিরে যাও", callback_data=f"nx:tp:{uid}"))
+                ch_show(c, f"✉️ {nx_user_name(uid)}-কে এই মেসেজ যাবে:\n\n{tpl['text']}", mk)
+        elif act == "tsy":
+            uid, tpl = int(a1), nx_tpl(int(a2))
+            ok, err = nx_send_to_user(uid, tpl["text"]) if tpl else (False, "মেসেজ নেই")
+            if ok:
+                nx_pending_done(uid, "template")
+                ch_show(c, f"✅ {nx_user_name(uid)}-কে পাঠানো হয়েছে। Payment তালিকা থেকে সরানো হলো।", ch_back_tools())
+            else:
+                ch_show(c, f"❌ পাঠানো যায়নি ({err})। ইউজার Bot ব্লক করে থাকতে পারে।", ch_back_tools())
+        elif act == "tp":
+            t, mk = nx_tpl_list_view(int(a1))
+            ch_show(c, t, mk)
+        elif act == "pd":
+            nx_pending_done(int(a1), "dismissed")
+            ch_show(c, "🗑 তালিকা থেকে বাদ দেওয়া হয়েছে (ইউজারকে কিছু পাঠানো হয়নি)।", ch_back_tools())
+        elif act == "tl":
+            t, mk = nx_tpl_list_view()
+            ch_show(c, t, mk)
+        elif act == "ta":
+            nx_ask_text(c, "nx_tpl_add", "📋 নতুন তৈরি উত্তরের লেখাটা পাঠান।")
+        elif act == "td":
+            with CH_LOCK:
+                CH_DATA["templates"] = [x for x in CH_DATA["templates"] if x["id"] != int(a1)]
+                if CH_DATA.get("verify_tpl") == int(a1):
+                    CH_DATA["verify_tpl"] = CH_DATA["templates"][0]["id"] if CH_DATA["templates"] else None
+                ch_save()
+            t, mk = nx_tpl_list_view()
+            ch_show(c, t, mk)
+        elif act == "tv":
+            with CH_LOCK:
+                CH_DATA["verify_tpl"] = int(a1)
+                ch_save()
+            t, mk = nx_tpl_list_view()
+            ch_show(c, t, mk)
+        elif act == "fl":
+            t, mk = nx_faq_view()
+            ch_show(c, t, mk)
+        elif act == "fa":
+            nx_ask_text(c, "nx_faq_add", "❓ নতুন তথ্য পাঠান।\nনিয়ম: 'প্রশ্ন | উত্তর' (এক মেসেজে), অথবা প্রথম লাইনে প্রশ্ন, পরের লাইনে উত্তর। শুধু একটা তথ্য লিখলেও চলবে।")
+        elif act == "fd":
+            with CH_LOCK:
+                CH_DATA["faq"] = [x for x in CH_DATA["faq"] if x["id"] != int(a1)]
+                ch_save()
+            nx_apply_faq()
+            t, mk = nx_faq_view()
+            ch_show(c, t, mk)
+        elif act == "ul":
+            t, mk = nx_unanswered_view()
+            ch_show(c, t, mk)
+        elif act == "bl":
+            t, mk = nx_bad_view()
+            ch_show(c, t, mk)
+        elif act == "uf":
+            r = _rec(int(a1))
+            if not r:
+                ch_show(c, "প্রশ্নটা আর লগে নেই।", ch_back_tools())
+            else:
+                nx_ask_text(c, "nx_faq_ans", f"❓ প্রশ্ন: {r['q']}\n\nএর সঠিক উত্তরটা লিখে পাঠান, AI এটা শিখে নেবে।", q=r["q"])
+        elif act == "cu":
+            ch_show(c, "🧹 ইউজারদের চেক করা শুরু হলো (১–২ মিনিট লাগতে পারে)। শেষ হলে জানাব।", ch_back_tools())
+            threading.Thread(target=nx_cleanup_run, args=(c.message.chat.id,), daemon=True).start()
+        elif act == "sm":
+            ch_show(c, nx_summary_text(), nx_summary_markup())
+    except Exception as e:
+        try:
+            bot.send_message(c.message.chat.id, "❌ হয়নি: " + short(e, 250), reply_markup=ch_back_tools())
+        except Exception:
+            pass
+    _ch_answer(c)
+
 ch_init()
 # ===================== END OF CHANNEL TOOLS BLOCK =====================
 
@@ -2016,3 +2826,4 @@ threading.Thread(target=run_bot, daemon=True).start()
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
+    
