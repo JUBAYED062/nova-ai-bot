@@ -2189,7 +2189,7 @@ def nx_pending_add(m):
         else:
             CH_DATA["pending"].append({"uid": u.id, "name": name, "uname": u.username or "", "ts": now, "last": now, "n": 1, "rem": 0,
                                        "status": "pending", "cap": (m.caption or "")[:80]})
-       done = [x for x in CH_DATA["pending"] if x["status"] != "pending"]
+        done = [x for x in CH_DATA["pending"] if x["status"] != "pending"]
         if len(done) > 30:
             for x in done[:-30]:
                 CH_DATA["pending"].remove(x)
@@ -2944,4 +2944,3 @@ threading.Thread(target=run_bot, daemon=True).start()
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
- 
