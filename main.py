@@ -1254,7 +1254,7 @@ def ch_after_success(iid, mids):
     with CH_LOCK:
         cur = ch_get(iid)
         CH_DATA["posts"].insert(0, post)
-        del CH_DATA["posts"][30:]
+        del CH_DATA["posts"][300:]
         if cur and it.get("repeat"):
             step = 86400 if it["repeat"] == "daily" else 604800
             nxt = cur.get("base_ts", cur["ts"])
@@ -1383,6 +1383,7 @@ def ch_init():
     try:
         _nx_norm()
         st_load()
+        nx_stats_restore()
         nx_apply_faq()
     except Exception as e:
         print("ch_init tools2 error:", repr(e), flush=True)
@@ -1522,20 +1523,48 @@ def ch_draft_markup(d):
     mk.row(_B("❌ বাতিল", callback_data="ch:x"))
     return mk
 
-def ch_list_view():
+PAGE = 10                                      # every history/list shows 10 items, then "See more"
+
+def ch_clamp(off, total):
+    try:
+        off = max(0, int(off or 0))
+    except Exception:
+        off = 0
+    return off if off < total else max(0, ((total - 1) // PAGE) * PAGE)
+
+def ch_pager_row(mk, prefix, off, total):
+    btns = []
+    if off > 0:
+        btns.append(_B(f"⬆️ আগের {bn(PAGE)}টা", callback_data=f"{prefix}:{max(0, off - PAGE)}"))
+    if off + PAGE < total:
+        btns.append(_B("⬇️ আরও দেখুন (See more)", callback_data=f"{prefix}:{off + PAGE}"))
+    if btns:
+        mk.row(*btns)
+
+def ch_range(off, total):
+    return f"{bn(off + 1)}–{bn(min(off + PAGE, total))} / মোট {bn(total)}"
+
+def ch_short_date(ts):
+    d = _cdt.fromtimestamp(ts, BD)
+    return f"{bn(d.day)} {_MONTHS[d.month - 1][:3]}"
+
+def ch_list_view(off=0):
     items = sorted(CH_DATA["schedules"], key=lambda i: i["ts"])
     if not items:
         return "📋 কোনো শিডিউল পোস্ট সেভ নেই।", ch_back()
-    t = "📋 সেভ করা পোস্ট:\n"
+    off = ch_clamp(off, len(items))
+    t = f"📋 সেভ করা পোস্ট ({ch_range(off, len(items))}):\n"
     mk = InlineKeyboardMarkup()
-    for it in items[:20]:
+    for it in items[off:off + PAGE]:
         rep = " 🔁" if it.get("repeat") else ""
         t += f"\n#{bn(it['id'])} {_STATUS.get(it['status'], it['status'])}{rep}\n   {fmt_when(it['ts'])}\n   {it['label']}\n"
-        mk.row(_B(f"🔎 #{it['id']} {it['label'][:28]}", callback_data=f"ch:i:{it['id']}"))
+        mk.row(_B(f"🔎 #{it['id']} {it['label'][:28]}", callback_data=f"ch:i:{it['id']}:{off}"))
+    ch_pager_row(mk, "ch:list", off, len(items))
     mk.row(_B("⬅️ মেনু", callback_data="ch:menu"))
     return t, mk
 
-def ch_item_view(it):
+
+def ch_item_view(it, off=0):
     t = (f"🔎 পোস্ট #{bn(it['id'])}\n{it['label']}\n\n⏰ {fmt_when(it['ts'])} ({fmt_left(it['ts'])})\n"
          f"📌 অবস্থা: {_STATUS.get(it['status'], it['status'])}\n"
          f"🔁 পুনরাবৃত্তি: {({'': 'নেই', 'daily': 'প্রতিদিন', 'weekly': 'প্রতি সপ্তাহ'})[it.get('repeat', '')]}\n"
@@ -1545,18 +1574,22 @@ def ch_item_view(it):
     mk = InlineKeyboardMarkup()
     mk.row(_B("👁 প্রিভিউ", callback_data=f"ch:pv:{it['id']}"), _B("⏰ সময় বদলাও", callback_data=f"ch:et:{it['id']}"))
     mk.row(_B("📤 এখনই পাঠাও", callback_data=f"ch:sn:{it['id']}"), _B("🗑 ডিলিট", callback_data=f"ch:dl:{it['id']}"))
-    mk.row(_B("⬅️ তালিকা", callback_data="ch:list"))
+    mk.row(_B("⬅️ তালিকা", callback_data=f"ch:list:{off}"))
     return t, mk
 
-def ch_posts_view():
-    posts = CH_DATA["posts"][:10]
+
+def ch_posts_view(off=0):
+    posts = CH_DATA["posts"]
     if not posts:
         return "🗂 Bot দিয়ে এখনো কোনো পোস্ট করা হয়নি।", ch_back()
+    off = ch_clamp(off, len(posts))
     mk = InlineKeyboardMarkup()
-    for p in posts:
-        mk.row(_B(f"{'📌 ' if p.get('pinned') else ''}{p['label'][:34]}", callback_data=f"ch:p:{p['mid']}"))
+    for p in posts[off:off + PAGE]:
+        mk.row(_B(f"{'📌 ' if p.get('pinned') else ''}{ch_short_date(p['ts'])} · {p['label'][:26]}", callback_data=f"ch:p:{p['mid']}:{off}"))
+    ch_pager_row(mk, "ch:posts", off, len(posts))
     mk.row(_B("⬅️ মেনু", callback_data="ch:menu"))
-    return "🗂 Bot-এর করা সাম্প্রতিক পোস্ট (একটা বেছে নিন):", mk
+    return f"🗂 Bot-এর করা সাম্প্রতিক পোস্ট ({ch_range(off, len(posts))}) — একটা বেছে নিন:", mk
+
 
 def ch_help_text():
     return ("ℹ️ ব্যবহার:\n"
@@ -1770,14 +1803,14 @@ def ch_callbacks(c):
             CH_STATE.pop(uid, None)
             ch_show(c, f"✅ সময় বদলানো হয়েছে (#{bn(it['id'])})\n⏰ {fmt_when(it['ts'])}", ch_back())
         elif act == "list":
-            t, mk = ch_list_view()
+            t, mk = ch_list_view(arg)
             ch_show(c, t, mk)
         elif act == "i":
             it = ch_get(int(arg))
             if not it:
                 ch_show(c, "পোস্টটা আর নেই।", ch_back())
             else:
-                t, mk = ch_item_view(it)
+                t, mk = ch_item_view(it, int(p[3]) if len(p) > 3 else 0)
                 ch_show(c, t, mk)
         elif act == "pv":
             it = ch_get(int(arg))
@@ -1833,25 +1866,26 @@ def ch_callbacks(c):
                         pass
                 ch_show(c, f"🗑 ডিলিট হয়েছে (#{bn(it['id'])})। এটা আর পাঠানো হবে না।", ch_back())
         elif act == "posts":
-            t, mk = ch_posts_view()
+            t, mk = ch_posts_view(arg)
             ch_show(c, t, mk)
         elif act in ("p", "pd", "pdy", "pp", "pu", "pe"):
             mid = int(arg)
+            off = int(p[3]) if len(p) > 3 else 0
             post = next((x for x in CH_DATA["posts"] if x["mid"] == mid), None)
             if not post:
                 ch_show(c, "পোস্টটা তালিকায় নেই।", ch_back())
             elif act == "p":
                 mk = InlineKeyboardMarkup()
-                mk.row(_B("📌 পিন", callback_data=f"ch:pp:{mid}"), _B("📍 আনপিন", callback_data=f"ch:pu:{mid}"))
-                row = [_B("🗑 ডিলিট", callback_data=f"ch:pd:{mid}")]
+                mk.row(_B("📌 পিন", callback_data=f"ch:pp:{mid}:{off}"), _B("📍 আনপিন", callback_data=f"ch:pu:{mid}:{off}"))
+                row = [_B("🗑 ডিলিট", callback_data=f"ch:pd:{mid}:{off}")]
                 if post.get("ptype") in ("text", "caption"):
-                    row.insert(0, _B("✏️ লেখা এডিট", callback_data=f"ch:pe:{mid}"))
+                    row.insert(0, _B("✏️ লেখা এডিট", callback_data=f"ch:pe:{mid}:{off}"))
                 mk.row(*row)
-                mk.row(_B("⬅️ তালিকা", callback_data="ch:posts"))
+                mk.row(_B("⬅️ তালিকা", callback_data=f"ch:posts:{off}"))
                 ch_show(c, f"🗂 {post['label']}\n" + (f"🔗 {CH_LINK}/{mid}" if CH_LINK else ""), mk)
             elif act == "pd":
                 mk = InlineKeyboardMarkup()
-                mk.row(_B("🗑 হ্যাঁ, চ্যানেল থেকে মুছো", callback_data=f"ch:pdy:{mid}"), _B("⬅️ ফিরে যাও", callback_data=f"ch:p:{mid}"))
+                mk.row(_B("🗑 হ্যাঁ, চ্যানেল থেকে মুছো", callback_data=f"ch:pdy:{mid}:{off}"), _B("⬅️ ফিরে যাও", callback_data=f"ch:p:{mid}:{off}"))
                 ch_show(c, f"চ্যানেল থেকে মুছে ফেলবেন?\n{post['label']}", mk)
             elif act == "pdy":
                 bot.delete_message(CHANNEL, mid)
@@ -1863,7 +1897,8 @@ def ch_callbacks(c):
                 with CH_LOCK:
                     CH_DATA["posts"].remove(post)
                     ch_save()
-                ch_show(c, "🗑 চ্যানেল থেকে মুছে ফেলা হয়েছে।", ch_back())
+                t, mk = ch_posts_view(off)
+                ch_show(c, "🗑 চ্যানেল থেকে মুছে ফেলা হয়েছে।\n\n" + t, mk)
             elif act == "pp":
                 bot.pin_chat_message(CHANNEL, mid, disable_notification=True)
                 post["pinned"] = True
@@ -1908,6 +1943,10 @@ def ch_callbacks(c):
                 lines.append("💾 STORAGE_CHAT_ID সেট নেই।")
             ch_show(c, "\n".join(lines), ch_back())
         elif act == "bk":
+            try:
+                nx_stats_snapshot()
+            except Exception:
+                pass
             ok = ch_backup_now()
             ch_show(c, "💾 Backup হয়েছে ✅" if ok else "💾 Backup হয়নি। " + (CH_BK["last_err"] or ("STORAGE_CHAT_ID সেট নেই" if not STORAGE_CHAT else "")), ch_back())
         elif act == "help":
@@ -1976,6 +2015,8 @@ def _nx_norm():
         CH_DATA.setdefault("daily", {})
         CH_DATA.setdefault("cleanup_ts", 0)
         CH_DATA.setdefault("last_summary", "")
+        CH_DATA.setdefault("stats_backup", True)
+        CH_DATA.setdefault("stats_snap", None)
         if not CH_DATA["templates"] and not CH_DATA.get("seeded"):
             for t in _SEED_TPL:
                 CH_DATA["templates"].append({"id": CH_DATA["tpl_next"], "text": t})
@@ -2009,6 +2050,28 @@ def st_save(force=False):
             print("stats save failed:", repr(e), flush=True)
         ST_D["dirty"] = False
         ST_D["t"] = time.time()
+
+def nx_stats_snapshot():
+    """copy the latest questions/ratings into the backed-up data (only when the option is ON)"""
+    if not CH_DATA.get("stats_backup", True):
+        return False
+    with ST_LOCK:
+        snap = {"t": int(time.time()), "next": ST["next"],
+                "qlog": [dict(x, a=(x.get("a") or "")[:200]) for x in ST["qlog"][-300:]], "fb": list(ST["fb"][-300:])}
+    with CH_LOCK:
+        CH_DATA["stats_snap"] = snap
+        ch_save()
+    return True
+
+def nx_stats_restore():
+    """after a fresh deploy the local log is empty: bring it back from the backup"""
+    global ST
+    snap = CH_DATA.get("stats_snap")
+    if CH_DATA.get("stats_backup", True) and snap and not ST["qlog"] and not ST["fb"]:
+        ST = {"qlog": list(snap.get("qlog", [])), "fb": list(snap.get("fb", [])), "next": snap.get("next", 1)}
+        ST_D["dirty"] = True
+        return True
+    return False
 
 def nx_qlog_add(uid, q, stt, a=""):
     with ST_LOCK:
@@ -2126,7 +2189,7 @@ def nx_pending_add(m):
         else:
             CH_DATA["pending"].append({"uid": u.id, "name": name, "uname": u.username or "", "ts": now, "last": now, "n": 1, "rem": 0,
                                        "status": "pending", "cap": (m.caption or "")[:80]})
-        done = [x for x in CH_DATA["pending"] if x["status"] != "pending"]
+       done = [x for x in CH_DATA["pending"] if x["status"] != "pending"]
         if len(done) > 30:
             for x in done[:-30]:
                 CH_DATA["pending"].remove(x)
@@ -2151,15 +2214,21 @@ def nx_pending_card(p):
     mk.row(_B("✉️ নিজে লিখে উত্তর", callback_data=f"rep_{p['uid']}"), _B("🗑 বাদ দাও", callback_data=f"nx:pd:{p['uid']}"))
     return t, mk
 
-def nx_send_pending(chat):
+def nx_send_pending(chat, off=0):
     items = sorted([p for p in CH_DATA["pending"] if p["status"] == "pending"], key=lambda p: p["ts"])
     if not items:
         bot.send_message(chat, "💳 কোনো Payment অপেক্ষায় নেই ✅", reply_markup=ch_back())
         return
-    bot.send_message(chat, f"💳 {bn(len(items))} জন অপেক্ষায় (পুরোনো আগে)" + (f", প্রথম {bn(8)}জন দেখাচ্ছি" if len(items) > 8 else ""))
-    for p in items[:8]:
+    off = ch_clamp(off, len(items))
+    bot.send_message(chat, f"💳 অপেক্ষায় ({ch_range(off, len(items))}), পুরোনো আগে")
+    for p in items[off:off + PAGE]:
         t, mk = nx_pending_card(p)
         bot.send_message(chat, t, reply_markup=mk)
+    if off + PAGE < len(items):
+        mk = InlineKeyboardMarkup()
+        mk.row(_B("⬇️ আরও দেখুন (See more)", callback_data=f"nx:pl:{off + PAGE}"))
+        bot.send_message(chat, f"আরও {bn(len(items) - off - PAGE)} জন আছে", reply_markup=mk)
+
 
 # ---------------- 📋 ready replies ----------------
 def nx_tpl(tid):
@@ -2239,19 +2308,38 @@ def nx_faq_add(q, a):
     nx_apply_faq()
     return ""
 
-def nx_faq_view():
+def nx_faq_view(off=0):
+    items = list(reversed(CH_DATA["faq"]))
     t = "❓ FAQ: AI এই তথ্যগুলো সঠিক ধরে উত্তর দেয়।\n\n"
     mk = InlineKeyboardMarkup()
-    if not CH_DATA["faq"]:
+    if not items:
         t += "এখনো কিছু যোগ করা নেই।\n"
-    for x in CH_DATA["faq"][-12:]:
-        t += f"#{bn(x['id'])} " + (f"প্রশ্ন: {x['q']}\n   উত্তর: {x['a'][:150]}\n\n" if x.get("q") else f"{x['a'][:180]}\n\n")
-        mk.row(_B(f"🗑 #{x['id']} ডিলিট", callback_data=f"nx:fd:{x['id']}"))
+    else:
+        off = ch_clamp(off, len(items))
+        t = f"❓ FAQ: AI এই তথ্যগুলো সঠিক ধরে উত্তর দেয় ({ch_range(off, len(items))})\n\n"
+        for x in items[off:off + PAGE]:
+            t += f"#{bn(x['id'])} " + (f"প্রশ্ন: {x['q'][:100]}\n   উত্তর: {x['a'][:120]}\n\n" if x.get("q") else f"{x['a'][:150]}\n\n")
+            mk.row(_B(f"🗑 #{x['id']} ডিলিট", callback_data=f"nx:fd:{x['id']}:{off}"))
+        ch_pager_row(mk, "nx:fl", off, len(items))
     mk.row(_B("➕ নতুন FAQ", callback_data="nx:fa"))
     mk.row(_B("⬅️ আরও টুল", callback_data="nx:menu"))
     return t, mk
 
-def nx_unanswered_view():
+
+def nx_mark_resolved(q, rid=None):
+    """after the admin taught the right answer: the question leaves the 'unanswered' and 👎 lists"""
+    k = (q or "").strip().lower()
+    with ST_LOCK:
+        for x in ST["qlog"]:
+            if x["q"].strip().lower() == k and x["st"] == "unanswered":
+                x["st"] = "faq"
+        for f in ST["fb"]:
+            r = _rec(f["rid"])
+            if f["rid"] == rid or (r and r["q"].strip().lower() == k):
+                f["done"] = True
+        ST_D["dirty"] = True
+
+def nx_unanswered_view(off=0):
     seen, rows = {}, []
     for x in reversed(ST["qlog"]):
         if x["st"] != "unanswered":
@@ -2262,37 +2350,48 @@ def nx_unanswered_view():
             continue
         seen[k] = {"rec": x, "n": 1}
         rows.append(seen[k])
-    rows = rows[:8]
-    mk = InlineKeyboardMarkup()
     if not rows:
         return "📭 উত্তর না-পাওয়া কোনো প্রশ্ন নেই ✅ (গত ৭ দিন)", ch_back_tools()
-    t = "📭 Bot যে প্রশ্নের উত্তর দিতে পারেনি (গত ৭ দিন):\n\n"
-    for r in rows:
+    off = ch_clamp(off, len(rows))
+    mk = InlineKeyboardMarkup()
+    t = f"📭 Bot যে প্রশ্নের উত্তর দিতে পারেনি, গত ৭ দিন ({ch_range(off, len(rows))}):\n\n"
+    for r in rows[off:off + PAGE]:
         x = r["rec"]
-        t += f"#{bn(x['id'])} {x['q']}" + (f"  ({bn(r['n'])} বার)" if r["n"] > 1 else "") + "\n"
-        mk.row(_B(f"➕ #{x['id']} উত্তর শেখাও", callback_data=f"nx:uf:{x['id']}"))
+        t += f"#{bn(x['id'])} {x['q'][:120]}" + (f"  ({bn(r['n'])} বার)" if r["n"] > 1 else "") + "\n"
+        mk.row(_B(f"➕ #{x['id']} উত্তর শেখাও", callback_data=f"nx:uf:{x['id']}:ul"))
+    ch_pager_row(mk, "nx:ul", off, len(rows))
     mk.row(_B("⬅️ আরও টুল", callback_data="nx:menu"))
     return t, mk
 
-def nx_bad_view():
+
+def nx_bad_view(off=0):
+    """👎 answers that still need a fix (a fixed one disappears from here)"""
     ups = sum(1 for x in ST["fb"] if x["v"] > 0)
     downs = [x for x in ST["fb"] if x["v"] < 0]
-    t = f"👍 {bn(ups)}   👎 {bn(len(downs))}  (গত ৭ দিন)\n\n"
-    mk = InlineKeyboardMarkup()
-    shown = 0
+    items, seen = [], set()
     for f in reversed(downs):
-        r = _rec(f["rid"])
-        if not r:
+        if f.get("done"):
             continue
-        t += f"#{bn(r['id'])} ❓ {r['q']}\n🤖 {r['a'][:150]}\n\n"
-        mk.row(_B(f"➕ #{r['id']} সঠিক উত্তর শেখাও", callback_data=f"nx:uf:{r['id']}"))
-        shown += 1
-        if shown >= 6:
-            break
-    if not shown:
-        t += "👎 পাওয়া কোনো উত্তর নেই ✅"
+        r = _rec(f["rid"])
+        k = r["q"].strip().lower() if r else None
+        if not r or k in seen:
+            continue
+        seen.add(k)
+        items.append(r)
+    t = f"👍 {bn(ups)}   👎 {bn(len(downs))}  (গত ৭ দিন)\n🛠 ঠিক করা বাকি: {bn(len(items))}টি\n\n"
+    mk = InlineKeyboardMarkup()
+    if not items:
+        t += "ঠিক করার মতো 👎 পাওয়া উত্তর নেই ✅"
+    else:
+        off = ch_clamp(off, len(items))
+        t += f"({ch_range(off, len(items))})\n\n"
+        for r in items[off:off + PAGE]:
+            t += f"#{bn(r['id'])} ❓ {r['q'][:100]}\n🤖 {r['a'][:120]}\n\n"
+            mk.row(_B(f"➕ #{r['id']} সঠিক উত্তর শেখাও", callback_data=f"nx:uf:{r['id']}:bl"))
+        ch_pager_row(mk, "nx:bl", off, len(items))
     mk.row(_B("⬅️ আরও টুল", callback_data="nx:menu"))
     return t, mk
+
 
 def ch_back_tools():
     mk = InlineKeyboardMarkup()
@@ -2346,6 +2445,7 @@ def nx_summary_send():
             CH_DATA["daily"].pop(k, None)
         CH_DATA["last_summary"] = day
         ch_save()
+    nx_stats_snapshot()
     ch_notify(nx_summary_text(day), nx_summary_markup())
 
 # ---------------- 🧹 blocked-user cleanup ----------------
@@ -2441,6 +2541,9 @@ def nx_tick():
             print("alert check error:", repr(e), flush=True)
     if ST_D["dirty"] and now - ST_D["t"] > 45:
         st_save()
+    snap = CH_DATA.get("stats_snap") or {}
+    if CH_DATA.get("stats_backup", True) and ST["qlog"] and now - snap.get("t", 0) > 6 * 3600 and snap.get("next") != ST["next"]:
+        nx_stats_snapshot()                  # every 6 hours, only if something new happened
 
 # ---------------- admin UI ----------------
 def nx_menu_markup():
@@ -2449,7 +2552,8 @@ def nx_menu_markup():
     mk.row(_B(f"💳 Payment তালিকা ({bn(npend)})", callback_data="nx:pl"), _B("📋 তৈরি উত্তর", callback_data="nx:tl"))
     mk.row(_B("❓ FAQ (AI-র তথ্য)", callback_data="nx:fl"), _B("📭 উত্তর না পাওয়া", callback_data="nx:ul"))
     mk.row(_B("👎 খারাপ রেটিং", callback_data="nx:bl"), _B("🧹 ব্লক পরিষ্কার", callback_data="nx:cu"))
-    mk.row(_B("📊 আজকের সারাংশ", callback_data="nx:sm"), _B("⬅️ মেনু", callback_data="ch:menu"))
+    mk.row(_B("📊 আজকের সারাংশ", callback_data="nx:sm"), _B("💾 প্রশ্ন/রেটিং Backup: " + ("ON" if CH_DATA.get("stats_backup", True) else "OFF"), callback_data="nx:sb"))
+    mk.row(_B("⬅️ মেনু", callback_data="ch:menu"))
     return mk
 
 def _nx_adm(m):
@@ -2538,13 +2642,13 @@ def nx_flow(m, st):
         if err:
             bot.send_message(m.chat.id, err, reply_markup=mk)
             return
-        with ST_LOCK:
-            for x in ST["qlog"]:
-                if x["q"].strip().lower() == st.get("q", "").strip().lower() and x["st"] == "unanswered":
-                    x["st"] = "faq"
-            ST_D["dirty"] = True
+        nx_mark_resolved(st.get("q", ""), st.get("rid"))
         CH_STATE.pop(uid, None)
-        bot.send_message(m.chat.id, "✅ শিখে নিয়েছি। এই ধরনের প্রশ্নে AI এখন এই তথ্য ব্যবহার করবে।", reply_markup=ch_back_tools())
+        back = InlineKeyboardMarkup()
+        if st.get("from") in ("ul", "bl"):
+            back.row(_B("⬅️ তালিকায় ফিরে যান", callback_data=f"nx:{st['from']}"))
+        back.row(_B("⬅️ আরও টুল", callback_data="nx:menu"))
+        bot.send_message(m.chat.id, "✅ শিখে নিয়েছি। এই প্রশ্নটা এখন তালিকা থেকে সরে গেছে, AI এই ধরনের প্রশ্নে এই তথ্য ব্যবহার করবে।", reply_markup=back)
     else:
         CH_STATE.pop(uid, None)
 
@@ -2567,7 +2671,12 @@ def nx_callbacks(c):
         if act == "menu":
             ch_show(c, "🧰 আরও টুল", nx_menu_markup())
         elif act == "pl":
-            nx_send_pending(c.message.chat.id)
+            if a1:
+                try:
+                    bot.edit_message_reply_markup(c.message.chat.id, c.message.message_id, reply_markup=None)    # the pressed See-more button goes away
+                except Exception:
+                    pass
+            nx_send_pending(c.message.chat.id, a1)
         elif act in ("pv", "ts"):
             uid = int(a1)
             tid = CH_DATA.get("verify_tpl") if act == "pv" else int(a2)
@@ -2612,7 +2721,7 @@ def nx_callbacks(c):
             t, mk = nx_tpl_list_view()
             ch_show(c, t, mk)
         elif act == "fl":
-            t, mk = nx_faq_view()
+            t, mk = nx_faq_view(a1)
             ch_show(c, t, mk)
         elif act == "fa":
             nx_ask_text(c, "nx_faq_add", "❓ নতুন তথ্য পাঠান।\nনিয়ম: 'প্রশ্ন | উত্তর' (এক মেসেজে), অথবা প্রথম লাইনে প্রশ্ন, পরের লাইনে উত্তর। শুধু একটা তথ্য লিখলেও চলবে।")
@@ -2621,25 +2730,34 @@ def nx_callbacks(c):
                 CH_DATA["faq"] = [x for x in CH_DATA["faq"] if x["id"] != int(a1)]
                 ch_save()
             nx_apply_faq()
-            t, mk = nx_faq_view()
+            t, mk = nx_faq_view(a2)
             ch_show(c, t, mk)
         elif act == "ul":
-            t, mk = nx_unanswered_view()
+            t, mk = nx_unanswered_view(a1)
             ch_show(c, t, mk)
         elif act == "bl":
-            t, mk = nx_bad_view()
+            t, mk = nx_bad_view(a1)
             ch_show(c, t, mk)
         elif act == "uf":
             r = _rec(int(a1))
             if not r:
                 ch_show(c, "প্রশ্নটা আর লগে নেই।", ch_back_tools())
             else:
-                nx_ask_text(c, "nx_faq_ans", f"❓ প্রশ্ন: {r['q']}\n\nএর সঠিক উত্তরটা লিখে পাঠান, AI এটা শিখে নেবে।", q=r["q"])
+                nx_ask_text(c, "nx_faq_ans", f"❓ প্রশ্ন: {r['q']}\n\nএর সঠিক উত্তরটা লিখে পাঠান, AI এটা শিখে নেবে।", q=r["q"], rid=r["id"], **{"from": a2 or "ul"})
         elif act == "cu":
             ch_show(c, "🧹 ইউজারদের চেক করা শুরু হলো (১–২ মিনিট লাগতে পারে)। শেষ হলে জানাব।", ch_back_tools())
             threading.Thread(target=nx_cleanup_run, args=(c.message.chat.id,), daemon=True).start()
         elif act == "sm":
             ch_show(c, nx_summary_text(), nx_summary_markup())
+        elif act == "sb":
+            with CH_LOCK:
+                CH_DATA["stats_backup"] = not CH_DATA.get("stats_backup", True)
+                if not CH_DATA["stats_backup"]:
+                    CH_DATA["stats_snap"] = None
+                ch_save()
+            if CH_DATA["stats_backup"]:
+                nx_stats_snapshot()
+            ch_show(c, "💾 প্রশ্ন ও রেটিংয়ের Backup এখন " + ("ON ✅ (প্রতি ৬ ঘণ্টায় এবং দৈনিক সারাংশের সময় সেভ হয়)" if CH_DATA["stats_backup"] else "OFF ❌ (পুরোনো Backup কপি মুছে ফেলা হয়েছে)"), nx_menu_markup())
     except Exception as e:
         try:
             bot.send_message(c.message.chat.id, "❌ হয়নি: " + short(e, 250), reply_markup=ch_back_tools())
@@ -2826,4 +2944,4 @@ threading.Thread(target=run_bot, daemon=True).start()
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
-    
+ 
